@@ -483,50 +483,156 @@ def _insert_record(conn, employee_id, work_date, node_id, description, hours,
     return {"saved": True, "need_confirm": False, "message": msg, "day_total": after}
 
 
-def submit_week(conn, employee_id, week_start, records, overtime_ok=False):
-    """校验并一次性保存同一周的工作记录。"""
-    days = {item["date"] for item in allowed_dates() if item["week_start"] == week_start}
-    if not days:
-        raise ValueError("请选择本周或上周")
-    if not isinstance(records, list) or not records:
+def _sync_records(conn, employee_id, days, records, overtime_ok=False, delete_ids=None,
+                  scope="所选周", confirm_label="本周"):
+    """按差异同步 days 日期集合内的工作记录。
+
+    records 中带 id 的行更新本人已有记录、不带 id 的行新增；delete_ids 为要移除的本人
+    记录 id；未改动的行跳过。任一受影响日期累计超 8h 且未确认时返回 need_confirm，
+    不写入任何数据。
+    """
+    if not isinstance(records, list):
+        raise ValueError("工作记录格式无效")
+    try:
+        delete_ids = [int(x) for x in (delete_ids or [])]
+    except (TypeError, ValueError):
+        raise ValueError("要删除的记录无效")
+    if not records and not delete_ids:
         raise ValueError("请至少填写一条工作记录")
 
-    totals = {}
+    emp = get_employee(conn, employee_id)
+    if not emp or not emp["active"]:
+        raise ValueError("员工不存在或已停用")
+
+    # 可填报日期内本人的已有记录，是更新/删除的合法对象集合
+    ph = ",".join("?" for _ in days)
+    existing = {r["id"]: dict(r) for r in conn.execute(
+        f"SELECT * FROM work_records WHERE employee_id = ? AND work_date IN ({ph})",
+        (employee_id, *sorted(days))).fetchall()}
+
+    updates, inserts, seen = [], [], set()
+    for row in records:
+        if not isinstance(row, dict) or not isinstance(row.get("date"), str):
+            raise ValueError("工作记录缺少有效日期")
+        day = row["date"]
+        if day not in days:
+            raise ValueError(f"{day} 不在可填报日期内")
+        description = row.get("description")
+        if not isinstance(description, str) or not description.strip():
+            raise ValueError(f"{day} 工作描述为必填项")
+        try:
+            node_id = int(row.get("node_id"))
+        except (TypeError, ValueError):
+            raise ValueError(f"{day} 请选择工作项目")
+        if not conn.execute("SELECT 1 FROM project_nodes WHERE id = ?", (node_id,)).fetchone():
+            raise ValueError(f"{day} 工作项目不存在")
+        try:
+            hours = float(row.get("hours"))
+        except (TypeError, ValueError):
+            raise ValueError(f"{day} 工时必须是数字")
+        if not math.isfinite(hours) or hours < 0 or hours > 24:
+            raise ValueError(f"{day} 工时必须在 0~24 之间")
+        rid = row.get("id")
+        if rid in (None, ""):
+            inserts.append((day, node_id, description.strip(), hours))
+            continue
+        try:
+            rid = int(rid)
+        except (TypeError, ValueError):
+            raise ValueError(f"{day} 记录 id 无效")
+        if rid not in existing:
+            raise ValueError(f"{day} 要修改的记录不存在或不属于{scope}")
+        if rid in seen:
+            raise ValueError(f"{day} 同一条记录不能重复提交")
+        seen.add(rid)
+        ex = existing[rid]
+        if (ex["work_date"] == day and ex["node_id"] == node_id
+                and ex["description"] == description.strip()
+                and abs(ex["hours"] - hours) < 1e-9):
+            continue  # 未改动的行不参与保存，也不触发超时确认
+        updates.append((rid, day, node_id, description.strip(), hours))
+
+    for rid in delete_ids:
+        if rid not in existing:
+            raise ValueError(f"要删除的记录不存在或不属于{scope}")
+        if rid in seen:
+            raise ValueError("同一条记录不能既修改又删除")
+
+    # 预演改动后的每日工时：未动的保留，更新剔除旧值，再叠加更新/新增
+    totals, counts = {}, {}
+
+    def add_total(day, hours):
+        totals[day] = totals.get(day, 0) + hours
+        counts[day] = counts.get(day, 0) + 1
+
+    skip = set(delete_ids) | {u[0] for u in updates}
+    for rid, rec in existing.items():
+        if rid not in skip:
+            add_total(rec["work_date"], rec["hours"])
+    for rid, day, node_id, description, hours in updates:
+        add_total(day, hours)
+    for day, node_id, description, hours in inserts:
+        add_total(day, hours)
+
+    affected = {existing[rid]["work_date"] for rid in delete_ids}
+    for rid, day, *_ in updates:
+        affected.add(day)
+        affected.add(existing[rid]["work_date"])
+    for day, *_ in inserts:
+        affected.add(day)
+
+    # 只对本次改动涉及的日期做超时确认，已确认过的旧记录不重复拦截
+    overtime = [f"{day} {totals[day]:g}h" for day in sorted(affected)
+                if totals.get(day, 0) > STANDARD_HOURS]
+    if overtime and not overtime_ok:
+        return {
+            "need_confirm": True,
+            "message": f"以下日期累计超过 {STANDARD_HOURS:g}h："
+                       f"{'、'.join(overtime)}。确认提交{confirm_label}记录？",
+        }
+
+    flag = 1 if overtime_ok else 0
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        for row in records:
-            if not isinstance(row, dict) or not isinstance(row.get("date"), str):
-                raise ValueError("工作记录缺少有效日期")
-            day = row["date"]
-            if day not in days:
-                raise ValueError(f"{day} 不在所选周的可填报日期内")
-            if not isinstance(row.get("description"), str):
-                raise ValueError(f"{day} 工作描述为必填项")
-            try:
-                node_id = int(row.get("node_id"))
-                result = _insert_record(conn, employee_id, day, node_id,
-                                        row["description"], row.get("hours"), "work",
-                                        overtime_ok, defer_overtime=True)
-            except TypeError as exc:
-                raise ValueError(f"{day} 请选择工作项目") from exc
-            except ValueError as exc:
-                raise ValueError(f"{day} {exc}") from exc
-            totals[day] = result["day_total"]
+        for rid in delete_ids:
+            conn.execute("DELETE FROM work_records WHERE id = ? AND employee_id = ?",
+                         (rid, employee_id))
+        for rid, day, node_id, description, hours in updates:
+            conn.execute(
+                """UPDATE work_records SET work_date=?, node_id=?, project_path=?,
+                   description=?, hours=?, overtime_ok=? WHERE id=? AND employee_id=?""",
+                (day, node_id, node_path(conn, node_id), description, hours, flag,
+                 rid, employee_id))
+        for day, node_id, description, hours in inserts:
+            conn.execute(
+                """INSERT INTO work_records
+                   (employee_id, work_date, node_id, project_path, description, hours,
+                    work_type, overtime_ok) VALUES (?,?,?,?,?,?,?,?)""",
+                (employee_id, day, node_id, node_path(conn, node_id), description,
+                 hours, "work", flag))
 
-        overtime = [f"{day} {total:g}h" for day, total in sorted(totals.items())
-                    if total > STANDARD_HOURS]
-        if overtime and not overtime_ok:
-            conn.rollback()
-            return {
-                "need_confirm": True,
-                "message": f"以下日期累计超过 {STANDARD_HOURS:g}h："
-                           f"{'、'.join(overtime)}。确认提交本周记录？",
-            }
-    short = sum(total < STANDARD_HOURS for total in totals.values())
-    message = f"已提交 {len(totals)} 天，共 {len(records)} 条记录"
+    parts = []
+    if updates:
+        parts.append(f"更新 {len(updates)} 条")
+    if inserts:
+        parts.append(f"新增 {len(inserts)} 条")
+    if delete_ids:
+        parts.append(f"删除 {len(delete_ids)} 条")
+    message = "已保存：" + ("、".join(parts) if parts else "无变更")
+    short = sum(1 for day in affected
+                if counts.get(day, 0) and totals[day] < STANDARD_HOURS)
     if short:
         message += f"。其中 {short} 天累计不足 {STANDARD_HOURS:g}h"
     return {"saved": True, "message": message}
+
+
+def submit_week(conn, employee_id, week_start, records, overtime_ok=False, delete_ids=None):
+    """保存所选周的工作记录（按差异同步，见 _sync_records）。"""
+    days = {item["date"] for item in allowed_dates() if item["week_start"] == week_start}
+    if not days:
+        raise ValueError("请选择本周或上周")
+    return _sync_records(conn, employee_id, days, records, overtime_ok, delete_ids,
+                         scope="所选周", confirm_label="本周")
 
 
 def update_record(conn, record_id, employee_id, work_date, node_id, description,

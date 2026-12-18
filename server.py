@@ -231,6 +231,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ok(service.submit_week(
                     conn, viewer["id"], data["week_start"],
                     data["records"], data.get("overtime_ok") is True,
+                    data.get("delete_ids") or [],
                 ))
 
             if path == "/api/records/update":

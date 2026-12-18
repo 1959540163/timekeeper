@@ -30,7 +30,6 @@
 
   <nav id="tabs" style="display:none">
     <button data-tab="records" class="active">记录列表</button>
-    <button data-tab="daily">每日填报</button>
     <button data-tab="weekly">每周填报</button>
     <button data-tab="missing">缺失与提醒</button>
     <button data-tab="summary">周报汇总</button>
@@ -59,32 +58,9 @@
     </form>
 
     <section id="tab-records" class="tab">
-      <div id="recordEditor" class="card" hidden>
-        <h2>编辑工作记录</h2>
-        <div class="form-row">
-          <label for="workDate">提交日期</label>
-          <select id="workDate"></select>
-        </div>
-        <div class="form-row">
-          <label>工作项目</label>
-          <select id="nodeSelect"></select>
-        </div>
-        <div class="form-row">
-          <label>工作描述</label>
-          <textarea id="desc" rows="3" placeholder="必填，例如：诊断现场中断状态任务重启上位机丢失问题"></textarea>
-          <div id="descPreview" class="desc-preview">提示：换行后每行会自动加 i. / ii. / iii. 编号</div>
-        </div>
-        <div class="form-row">
-          <label>工时（小时）</label>
-          <input type="number" id="hours" min="0" max="24" step="0.5" value="8">
-        </div>
-        <button id="saveRecordBtn" class="primary">保存修改</button>
-        <button id="cancelEditBtn">取消编辑</button>
-        <span id="editMsg" class="msg" role="status"></span>
-      </div>
       <div class="card">
         <h2>记录列表</h2>
-        <div class="hint">显示上一周整周至今天的记录，可逐条编辑或删除。</div>
+        <div class="hint">显示上一周整周至今天的记录，可逐条删除；修改记录请在「每周填报」中进行。</div>
         <div id="recordsTotal" class="day-total">列表合计：0h</div>
         <div id="formMsg" class="msg" role="status"></div>
         <table id="recordTable">
@@ -92,32 +68,6 @@
           <tbody></tbody>
         </table>
       </div>
-    </section>
-
-    <section id="tab-daily" class="tab" style="display:none">
-      <form id="dailyForm" class="card">
-        <h2>每日填报</h2>
-        <div class="form-row">
-          <label for="dailyDate">提交日期</label>
-          <select id="dailyDate" required></select>
-          <div id="dailyTotal" class="day-total">当日累计：0h</div>
-        </div>
-        <div class="form-row">
-          <label for="dailyProject">工作项目</label>
-          <select id="dailyProject" required></select>
-        </div>
-        <div class="form-row">
-          <label for="dailyDesc">工作描述</label>
-          <textarea id="dailyDesc" rows="3" required></textarea>
-          <div id="dailyPreview" class="desc-preview">提示：换行后每行会自动加 i. / ii. / iii. 编号</div>
-        </div>
-        <div class="form-row">
-          <label for="dailyHours">工时（小时）</label>
-          <input type="number" id="dailyHours" min="0" max="24" step="any" value="8" required>
-        </div>
-        <button id="submitDaily" type="submit" class="primary">添加记录</button>
-        <span id="dailyMsg" class="msg" role="status"></span>
-      </form>
     </section>
 
     <section id="tab-weekly" class="tab" style="display:none">
@@ -128,7 +78,7 @@
             <label for="fillWeek">填报周</label>
             <select id="fillWeek"></select>
           </div>
-          <p class="hint">默认显示周一至周五。需要补录周末时，可在下方添加日期。整行留空会跳过，已有记录可在「记录列表」中编辑。</p>
+          <p class="hint">默认显示周一至周五。选周时会带出该周已有记录，可直接修改、追加或移除；提交时按差异保存（改了才更新、新行新增、移除的行删除）。需要补录周末时，可在下方添加日期；整行留空会跳过。</p>
           <div id="weekDays"></div>
         </fieldset>
         <button id="submitWeek" type="submit" class="primary">提交所选周</button>

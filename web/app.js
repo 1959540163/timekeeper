@@ -1,7 +1,6 @@
 let me = null;
 let bootstrap = null;
 let sessionToken = '';
-let editingId = null;
 let currentRows = [];
 
 const $ = id => document.getElementById(id);
@@ -72,20 +71,6 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-function updateDescPreview(input = $('desc'), el = $('descPreview')) {
-  const lines = descLines(input.value);
-  if (lines.length > 1) {
-    el.className = 'desc-preview active';
-    el.textContent = '汇总显示：\n' + lines.map((s, i) => `${roman(i + 1)}.${s}`).join('\n');
-  } else {
-    el.className = 'desc-preview';
-    el.textContent = lines.length
-      ? '单行内容：汇总时不加编号'
-      : '提示：换行后每行会自动加 i. / ii. / iii. 编号';
-  }
-}
-$('desc').addEventListener('input', () => updateDescPreview());
-$('dailyDesc').addEventListener('input', () => updateDescPreview($('dailyDesc'), $('dailyPreview')));
 
 async function init() {
   const { employees } = await api('/api/bootstrap');
@@ -94,7 +79,6 @@ async function init() {
 }
 
 function initEmployeeForms() {
-  fillWorkDates();
   $('missingWeek').value = bootstrap.week.week_start;
   $('summaryWeek').value = bootstrap.week.week_start;
   fillNodes();
@@ -124,22 +108,11 @@ function nodeOptions(placeholder) {
 }
 
 function fillNodes() {
-  $('nodeSelect').innerHTML = nodeOptions(null);
-  $('dailyProject').innerHTML = nodeOptions('请选择项目');
   $('parentNode').innerHTML = nodeOptions('（根节点）');
   $('branchSelect').innerHTML = nodeOptions('（全部分支）');
   $('reportBranch').innerHTML = nodeOptions('（全部项目）');
   $('trendNode').innerHTML = nodeOptions(null);
   renderNodeTree();
-}
-
-// 提交日期只给有限选项：上一周整周 + 本周一至今天
-function fillWorkDates() {
-  const days = bootstrap.allowed_dates || [];
-  const options = days.map(x =>
-    `<option value="${x.date}">${x.label}</option>`).join('');
-  $('workDate').innerHTML = options;
-  $('dailyDate').innerHTML = options;
 }
 
 function dateInfo(day) {
@@ -191,10 +164,6 @@ $('loginForm').onsubmit = async event => {
   if (me?.id !== emp.id) {
     initEmployeeForms();
     initWeekForm();
-    resetForm();
-    $('dailyForm').reset();
-    updateDescPreview($('dailyDesc'), $('dailyPreview'));
-    $('dailyMsg').textContent = '';
     currentRows = [];
     $('recordTable').querySelector('tbody').replaceChildren();
     $('recordsTotal').textContent = '列表合计：0h';
@@ -282,8 +251,15 @@ document.querySelectorAll('#tabs button').forEach(b => {
     b.classList.add('active');
     document.querySelectorAll('.tab').forEach(s => s.style.display = 'none');
     $('tab-' + b.dataset.tab).style.display = 'block';
-    if (['records', 'daily'].includes(b.dataset.tab)) loadRecords();
-    if (b.dataset.tab === 'weekly') refreshWeekProjects();
+    if (b.dataset.tab === 'records') loadRecords();
+    if (b.dataset.tab === 'weekly') {
+      refreshProjectSelects();
+      // 进入每周填报时刷新所选周：有未保存改动则保留，避免误清
+      const group = currentWeekGroup();
+      if (group && !group.dataset.dirty) {
+        loadWeekIntoForm(group.dataset.week);
+      }
+    }
     if (b.dataset.tab === 'missing') loadMissing();
     if (b.dataset.tab === 'summary') loadSummary();
     if (b.dataset.tab === 'reports') switchReportSubTab('hours');
@@ -292,6 +268,37 @@ document.querySelectorAll('#tabs button').forEach(b => {
     }
   };
 });
+
+function currentWeekGroup() {
+  return [...$('weekDays').children].find(g => g.dataset.week === $('fillWeek').value);
+}
+
+function createWeekDay(day, records) {
+  const section = document.createElement('fieldset');
+  section.className = 'week-day';
+  section.dataset.date = day.date;
+  section.innerHTML = `<legend>${esc(day.label)}</legend>
+    <div class="week-rows"></div><button type="button" class="mini">添加项目</button>`;
+  section.querySelector('button').onclick = () => addWeekRow(section);
+  if (records && records.length) records.forEach(r => addWeekRow(section, r));
+  else addWeekRow(section);
+  return section;
+}
+
+function addWeekendButton(group, weekend, day) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = `添加周${day.weekday}（${day.date}）`;
+  button.onclick = () => {
+    const nextDay = [...group.querySelectorAll('.week-day')]
+      .find(section => section.dataset.date > day.date);
+    const section = createWeekDay(day, null);
+    group.insertBefore(section, nextDay || weekend);
+    button.remove();
+    section.querySelector('select').focus();
+  };
+  weekend.append(button);
+}
 
 function initWeekForm() {
   const weeks = new Map();
@@ -305,48 +312,81 @@ function initWeekForm() {
     $('fillWeek').add(new Option(`${days[0].week_label}（${start} 至 ${days.at(-1).date}）`, start));
     const group = document.createElement('div');
     group.dataset.week = start;
-    function createDay(day) {
-      const section = document.createElement('fieldset');
-      section.className = 'week-day';
-      section.dataset.date = day.date;
-      section.innerHTML = `<legend>${esc(day.label)}</legend>
-        <div class="week-rows"></div><button type="button" class="mini">添加项目</button>`;
-      section.querySelector('button').onclick = () => addWeekRow(section);
-      addWeekRow(section);
-      return section;
-    }
     for (const day of days.filter(day => !['六', '日'].includes(day.weekday))) {
-      group.append(createDay(day));
+      group.append(createWeekDay(day, null));
     }
     const weekend = document.createElement('div');
     weekend.className = 'form-row inline';
     for (const day of days.filter(day => ['六', '日'].includes(day.weekday))) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = `添加周${day.weekday}（${day.date}）`;
-      button.onclick = () => {
-        const nextDay = [...group.querySelectorAll('.week-day')]
-          .find(section => section.dataset.date > day.date);
-        const section = createDay(day);
-        group.insertBefore(section, nextDay || weekend);
-        button.remove();
-        section.querySelector('select').focus();
-      };
-      weekend.append(button);
+      addWeekendButton(group, weekend, day);
     }
     if (weekend.children.length) group.append(weekend);
+    const markDirty = () => { group.dataset.dirty = '1'; };
+    group.addEventListener('input', markDirty);
+    group.addEventListener('change', markDirty);
     $('weekDays').append(group);
   }
   showSelectedWeek();
 }
 
-function addWeekRow(day) {
+// 选周时从服务端回填该周已有记录（带 recordId）；重建该周 DOM，丢弃未保存改动
+async function loadWeekIntoForm(week) {
+  const group = [...$('weekDays').children].find(g => g.dataset.week === week);
+  if (!group) return;
+  const days = bootstrap.allowed_dates.filter(d => d.week_start === week)
+    .sort((a, b) => (a.date < b.date ? -1 : 1));
+  if (!days.length) return;
+  group.dataset.dirty = '';
+  let rows;
+  try {
+    rows = await api(`/api/records?date_from=${days[0].date}&date_to=${days.at(-1).date}`);
+  } catch (e) {
+    msg($('weekMsg'), e.message, false);
+    return;
+  }
+  if (group.dataset.dirty === '1') return; // 拉取期间用户已开始编辑，不覆盖
+  const byDate = {};
+  rows.forEach(r => (byDate[r.work_date] = byDate[r.work_date] || []).push(r));
+
+  group.replaceChildren();
+  const weekend = document.createElement('div');
+  weekend.className = 'form-row inline';
+  for (const day of days) {
+    const records = byDate[day.date] || [];
+    const isWeekend = ['六', '日'].includes(day.weekday);
+    if (isWeekend && !records.length) {
+      addWeekendButton(group, weekend, day);
+      continue;
+    }
+    // 周末若已有记录也自动展开该天
+    group.append(createWeekDay(day, records));
+  }
+  if (weekend.children.length) group.append(weekend);
+  group.dataset.loaded = '1';
+  group.dataset.dirty = '';
+  group.dataset.recordIds = JSON.stringify(rows.map(r => r.id));
+}
+
+function addWeekRow(day, record) {
   const row = document.createElement('div');
   row.className = 'week-row';
   row.innerHTML = `<select class="week-project" aria-label="工作项目">${nodeOptions('请选择项目')}</select>
     <textarea rows="2" placeholder="工作描述" aria-label="工作描述"></textarea>
     <input type="number" min="0" max="24" step="any" placeholder="工时" aria-label="工时（小时）">
     <button type="button" class="mini">移除</button>`;
+  if (record) {
+    // 已有记录回填：带 recordId，提交时按差异同步；节点已删则补临时选项展示原路径
+    row.dataset.recordId = record.id;
+    const select = row.querySelector('select');
+    select.dataset.extraLabel = record.project_path;
+    if (![...select.options].some(o => o.value === String(record.node_id))) {
+      select.insertAdjacentHTML('beforeend',
+        `<option value="${record.node_id}">${esc(record.project_path)}</option>`);
+    }
+    select.value = String(record.node_id);
+    row.querySelector('textarea').value = record.description;
+    row.querySelector('input').value = record.hours;
+  }
   row.querySelector('button').onclick = () => {
     const rows = row.parentElement;
     row.remove();
@@ -355,11 +395,15 @@ function addWeekRow(day) {
   day.querySelector('.week-rows').append(row);
 }
 
-function refreshWeekProjects() {
+function refreshProjectSelects() {
   const options = nodeOptions('请选择项目');
-  $('weekDays').querySelectorAll('.week-project').forEach(select => {
+  document.querySelectorAll('.week-project').forEach(select => {
     const project = select.value;
     select.innerHTML = options;
+    if (project && ![...select.options].some(o => o.value === project) && select.dataset.extraLabel) {
+      select.insertAdjacentHTML('beforeend',
+        `<option value="${project}">${esc(select.dataset.extraLabel)}</option>`);
+    }
     select.value = [...select.options].some(o => o.value === project) ? project : '';
   });
 }
@@ -370,6 +414,10 @@ function showSelectedWeek() {
     group.querySelectorAll('.week-day').forEach(day => { day.disabled = group.hidden; });
   }
   $('weekMsg').textContent = '';
+  const group = currentWeekGroup();
+  if (group && group.dataset.loaded !== '1' && !group.dataset.dirty) {
+    loadWeekIntoForm(group.dataset.week);
+  }
 }
 
 $('fillWeek').onchange = showSelectedWeek;
@@ -378,7 +426,8 @@ $('weekForm').onsubmit = async event => {
   event.preventDefault();
   const employeeId = me.id;
   const week = $('fillWeek').value;
-  const days = $('weekDays').querySelectorAll('[data-week]:not([hidden]) .week-day');
+  const group = currentWeekGroup();
+  const days = group.querySelectorAll('.week-day');
   const records = [];
   for (const day of days) {
     for (const row of day.querySelectorAll('.week-row')) {
@@ -392,20 +441,28 @@ $('weekForm').onsubmit = async event => {
         missing.focus();
         return;
       }
-      records.push({
+      const item = {
         date: day.dataset.date, node_id: Number(node.value),
         description: desc.value, hours: Number(hours.value),
-      });
+      };
+      if (row.dataset.recordId) item.id = Number(row.dataset.recordId);
+      records.push(item);
     }
   }
-  if (!records.length) {
+  // 被移除的已有记录：回填时的记录 id 减去仍保留在表单里的
+  let loadedIds = [];
+  try { loadedIds = JSON.parse(group.dataset.recordIds || '[]'); } catch {}
+  const keptIds = new Set(records.filter(r => r.id != null).map(r => r.id));
+  const deleteIds = loadedIds.filter(id => !keptIds.has(id));
+  if (!records.length && !deleteIds.length) {
     msg($('weekMsg'), '请至少填写一条工作记录', false);
     return;
   }
 
   const saveWeek = overtimeOk => api('/api/records/week', {
     method: 'POST',
-    body: { employee_id: employeeId, week_start: week, records, overtime_ok: overtimeOk },
+    body: { employee_id: employeeId, week_start: week, records,
+            delete_ids: deleteIds, overtime_ok: overtimeOk },
   });
   const controls = ['weekFields', 'submitWeek', 'logoutBtn'].map($);
   controls.forEach(el => { el.disabled = true; });
@@ -417,10 +474,7 @@ $('weekForm').onsubmit = async event => {
       if (!confirmed) return;
       result = await saveWeek(true);
     }
-    for (const day of days) {
-      day.querySelector('.week-rows').replaceChildren();
-      addWeekRow(day);
-    }
+    await loadWeekIntoForm(week);
     msg($('weekMsg'), result.message, true);
   } catch (e) {
     msg($('weekMsg'), e.message, false);
@@ -478,131 +532,14 @@ async function loadRecords() {
         <td>${esc(r.project_path)}</td>
         <td>${esc(formatDesc(r.description)).replace(/\n/g, '<br>')}</td>
         <td>${r.hours}h</td>
-        <td><button class="mini" onclick="editRecord(${r.id})">编辑</button>
-            <button class="mini" onclick="delRecord(${r.id})">删除</button></td>
+        <td><button class="mini" onclick="delRecord(${r.id})">删除</button></td>
       </tr>`).join('');
     return head + body;
   }).join('') || '<tr><td colspan="4" class="empty">暂无记录</td></tr>';
 
   const allTotal = rows.reduce((s, r) => s + r.hours, 0);
   $('recordsTotal').textContent = `列表合计：${allTotal}h`;
-  updateDailyTotal();
 }
-
-function updateDailyTotal() {
-  const date = $('dailyDate').value;
-  const total = currentRows.filter(row => row.work_date === date)
-    .reduce((sum, row) => sum + row.hours, 0);
-  $('dailyTotal').textContent = `当日累计：${total}h`;
-}
-
-$('dailyDate').onchange = updateDailyTotal;
-
-$('dailyForm').onsubmit = async event => {
-  event.preventDefault();
-  const payload = {
-    employee_id: me.id,
-    date: $('dailyDate').value,
-    node_id: Number($('dailyProject').value),
-    description: $('dailyDesc').value,
-    hours: Number($('dailyHours').value),
-    overtime_ok: false,
-  };
-  const controls = [...$('dailyForm').elements, $('logoutBtn')];
-  controls.forEach(el => { el.disabled = true; });
-  const save = () => api('/api/records', { method: 'POST', body: payload });
-  try {
-    let result = await save();
-    if (result.need_confirm) {
-      const confirmed = await new Promise(resolve =>
-        askConfirm(result.message, () => resolve(true), () => resolve(false)));
-      if (!confirmed) return;
-      payload.overtime_ok = true;
-      result = await save();
-    }
-    msg($('dailyMsg'), result.message, true);
-    $('dailyDesc').value = '';
-    $('dailyHours').value = 8;
-    updateDescPreview($('dailyDesc'), $('dailyPreview'));
-    await loadRecords();
-  } catch (e) {
-    msg($('dailyMsg'), e.message, false);
-  } finally {
-    controls.forEach(el => { el.disabled = false; });
-  }
-};
-
-function resetForm() {
-  editingId = null;
-  $('recordEditor').hidden = true;
-  $('editMsg').textContent = '';
-}
-
-window.editRecord = id => {
-  const r = currentRows.find(x => x.id === id);
-  if (!r) return;
-  editingId = id;
-  $('recordEditor').hidden = false;
-  $('editMsg').textContent = '';
-  $('formMsg').textContent = '';
-  // 记录日期/项目若不在当前下拉选项里，临时补一项，避免赋值失败导致提交空值
-  if (![...$('workDate').options].some(o => o.value === r.work_date)) {
-    const label = dateInfo(r.work_date) ? dateInfo(r.work_date).label : r.work_date;
-    $('workDate').insertAdjacentHTML('beforeend',
-      `<option value="${r.work_date}">${esc(label)}</option>`);
-  }
-  $('workDate').value = r.work_date;
-  if (![...$('nodeSelect').options].some(o => o.value === String(r.node_id))) {
-    $('nodeSelect').insertAdjacentHTML('beforeend',
-      `<option value="${r.node_id}">${esc(r.project_path)}</option>`);
-  }
-  $('nodeSelect').value = String(r.node_id);
-  $('desc').value = r.description;
-  $('hours').value = r.hours;
-  updateDescPreview();
-  $('desc').focus();
-  $('desc').scrollIntoView({ behavior: 'smooth', block: 'center' });
-};
-
-$('cancelEditBtn').onclick = resetForm;
-
-function finishSave(r) {
-  msg($('formMsg'), r.message, true);
-  resetForm();
-  loadRecords();
-}
-
-$('saveRecordBtn').onclick = async () => {
-  if (editingId === null) return;
-  const payload = {
-    id: editingId,
-    employee_id: me.id,
-    date: $('workDate').value,
-    node_id: Number($('nodeSelect').value),
-    description: $('desc').value,
-    hours: Number($('hours').value),
-    overtime_ok: false,
-  };
-  const url = '/api/records/update';
-  try {
-    const r = await api(url, { method: 'POST', body: payload });
-    if (r.need_confirm) {
-      askConfirm(r.message, async () => {
-        payload.overtime_ok = true;
-        try {
-          const rr = await api(url, { method: 'POST', body: payload });
-          finishSave(rr);
-        } catch (e) {
-          msg($('editMsg'), e.message, false);
-        }
-      });
-      return;
-    }
-    finishSave(r);
-  } catch (e) {
-    msg($('editMsg'), e.message, false);
-  }
-};
 
 window.delRecord = id => {
   askConfirm('确定删除这条记录？', async () => {
@@ -610,7 +547,6 @@ window.delRecord = id => {
       await api('/api/records/delete', {
         method: 'POST', body: { id, employee_id: me.id },
       });
-      if (editingId === id) resetForm();
       loadRecords();
     } catch (e) {
       msg($('formMsg'), e.message, false);
