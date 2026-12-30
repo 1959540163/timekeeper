@@ -11,21 +11,30 @@
   <header>
     <h1>TimeKeeper 工作报告</h1>
     <div id="userbar">
-      <form id="loginForm">
-        <select id="loginSelect" aria-label="员工姓名" autocomplete="username" required></select>
-        <input id="loginPassword" type="password" placeholder="密码" aria-label="登录密码"
-               autocomplete="current-password" required maxlength="128">
-        <button id="loginBtn" type="submit">登录</button>
-      </form>
       <span id="whoami"></span>
       <button id="changePasswordBtn" type="button" hidden>修改密码</button>
       <button id="logoutBtn" type="button" hidden>退出登录</button>
     </div>
   </header>
 
-  <div id="loginHint" class="hint">
-    请选择姓名并输入密码登录。
-  </div>
+  <section id="loginPanel">
+    <form id="loginForm" class="card form-card login-card">
+      <h2>账号登录</h2>
+      <div id="loginHint" class="hint">请选择姓名并输入密码登录。</div>
+      <div class="form-row">
+        <label for="loginSelect">员工</label>
+        <select id="loginSelect" autocomplete="username" required></select>
+      </div>
+      <div class="form-row">
+        <label for="loginPassword">密码</label>
+        <input id="loginPassword" type="password" placeholder="请输入密码" aria-label="登录密码"
+               autocomplete="current-password" required maxlength="128">
+      </div>
+      <div class="form-actions">
+        <button id="loginBtn" type="submit" class="primary">登录</button>
+      </div>
+    </form>
+  </section>
   <div id="loginMsg" class="msg" role="status"></div>
 
   <nav id="tabs" style="display:none">
@@ -34,11 +43,12 @@
     <button data-tab="missing">缺失与提醒</button>
     <button data-tab="summary">周报汇总</button>
     <button data-tab="reports">统计报表</button>
+    <button data-tab="calendar">工作日历</button>
     <button data-tab="admin">管理</button>
   </nav>
 
   <main id="main" style="display:none">
-    <form id="passwordForm" class="card" hidden>
+    <form id="passwordForm" class="card form-card" hidden>
       <h2>修改密码</h2>
       <div class="form-row">
         <label for="currentPassword">当前密码</label>
@@ -52,9 +62,11 @@
         <label for="confirmPassword">确认新密码</label>
         <input id="confirmPassword" type="password" autocomplete="new-password" required maxlength="128">
       </div>
-      <button id="savePasswordBtn" type="submit" class="primary">保存密码</button>
-      <button id="cancelPasswordBtn" type="button">取消</button>
-      <span id="passwordMsg" class="msg" role="status"></span>
+      <div class="form-actions">
+        <button id="savePasswordBtn" type="submit" class="primary">保存密码</button>
+        <button id="cancelPasswordBtn" type="button">取消</button>
+      </div>
+      <div id="passwordMsg" class="msg" role="status"></div>
     </form>
 
     <section id="tab-records" class="tab">
@@ -77,12 +89,24 @@
           <div class="form-row inline">
             <label for="fillWeek">填报周</label>
             <select id="fillWeek"></select>
+            <button type="button" id="pasteFillBtn" title="粘贴工作描述 JSON，自动填入当前周的对应日期">粘贴填充</button>
           </div>
-          <p class="hint">默认显示周一至周五。选周时会带出该周已有记录，可直接修改、追加或移除；提交时按差异保存（改了才更新、新行新增、移除的行删除）。需要补录周末时，可在下方添加日期；整行留空会跳过。</p>
           <div id="weekDays"></div>
         </fieldset>
-        <button id="submitWeek" type="submit" class="primary">提交所选周</button>
-        <span id="weekMsg" class="msg" role="status"></span>
+        <div class="form-actions">
+          <button id="submitWeek" type="submit" class="primary">提交所选周</button>
+          <span id="weekMsg" class="msg" role="status"></span>
+        </div>
+        <dialog id="pasteFillDialog">
+          <h2>粘贴填充</h2>
+          <div class="hint">粘贴工作内容 JSON：<code>{"records":[{"date":"2026-12-23","project":"牧野/WCS/WCS后端","description":"做了什么"}]}</code>。<code>project</code> 可省略——写了就按项目树自动选中对应下拉框，没写或匹配不上则留空手选；<code>description</code> 里用「；」分点会自动拆成多行（系统显示为 i./ii. 编号）；工时留空手填；日期必须在当前所选周内（仅上周/本周可填）。</div>
+          <textarea id="pasteFillText" rows="10" placeholder='{"records":[{"date":"2026-12-23","project":"牧野/WCS/WCS后端","description":"做了什么"}]}'></textarea>
+          <div class="form-actions">
+            <button type="button" id="pasteFillApply" class="primary">填入当前周</button>
+            <button type="button" id="pasteFillCancel">取消</button>
+          </div>
+          <div id="pasteFillMsg" class="msg" role="status"></div>
+        </dialog>
       </form>
     </section>
 
@@ -103,16 +127,57 @@
     <!-- 周报汇总 -->
     <section id="tab-summary" class="tab" style="display:none">
       <div class="card">
-        <h2>分支汇总</h2>
-        <div class="form-row inline">
-          <label>项目分支</label>
-          <select id="branchSelect"></select>
-          <label>周起始日</label>
-          <input type="date" id="summaryWeek">
-          <button id="refreshSummary">生成汇总</button>
-          <button id="copySummary">复制文本</button>
+        <div class="summary-head">
+          <h2>周报汇总</h2>
+          <nav id="summarySubTabs" class="subtabs summary-subtabs">
+            <button data-subtab="week" class="active">按周汇总</button>
+            <button data-subtab="quarter">季度汇总</button>
+          </nav>
         </div>
-        <pre id="summaryText"></pre>
+        <div id="subtab-summary-week" class="subtab">
+          <div class="form-row inline">
+            <label>项目分支</label>
+            <select id="branchSelect"></select>
+            <label>周起始日</label>
+            <input type="date" id="summaryWeek">
+            <button id="refreshSummary">生成汇总</button>
+            <button id="copySummary">复制文本</button>
+            <label class="switch" title="开启后按员工分组展示；关闭为文本格式">
+              <input type="checkbox" id="summaryStructured"><span class="switch-slider"></span>结构化视图
+            </label>
+          </div>
+          <div id="summaryCards" hidden>
+            <div class="summary-layout">
+              <div id="summaryPeople" class="summary-people"></div>
+              <div id="summaryDetail" class="summary-detail"></div>
+            </div>
+            <div id="summaryAnomalies"></div>
+          </div>
+          <pre id="summaryText"></pre>
+        </div>
+        <div id="subtab-summary-quarter" class="subtab" style="display:none">
+          <div class="form-row inline">
+            <label>项目分支</label>
+            <select id="quarterBranchSelect"></select>
+            <label>季度</label>
+            <select id="quarterSelect"></select>
+            <button id="generateQuarterBtn" class="primary">生成季度汇总</button>
+            <button id="copyQuarterBtn">复制文本</button>
+          </div>
+          <pre id="quarterText"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- 工作日历 -->
+    <section id="tab-calendar" class="tab" style="display:none">
+      <div class="card">
+        <h2>工作日历</h2>
+        <div class="form-row inline">
+          <label>年份</label>
+          <select id="calendarYear"></select>
+        </div>
+        <div id="calendarMonths"></div>
       </div>
     </section>
 
@@ -141,7 +206,13 @@
           <h2>用户管理</h2>
           <div class="hint">勾选权限角色（Leader / Manager / Admin），三项都不勾即为普通员工 Staff；可指定直接汇报的 Leader（可为空）。状态可设为在职 / 休假 / 离职：后两者保留历史数据，但不能登录填报，也不进入缺失与提醒；若该员工有下属，保存时会提示并清空其下属的 Leader 字段，需重新指定他人。成本系数范围 0~1，缺省 Staff 0.4 / Leader 0.8 / Manager、Admin 1，可在统计报表中启用折算。</div>
           <div id="userPasswordStatus" class="msg" role="status"></div>
-          <div id="userList"></div>
+          <div class="user-list-wrap">
+            <div class="user-head">
+              <span>用户</span><span>角色</span><span>状态</span><span>成本系数</span>
+              <span>Leader</span><span>操作</span>
+            </div>
+            <div id="userList"></div>
+          </div>
           <dialog id="userPasswordDialog">
             <form id="userPasswordForm">
               <h2 id="userPasswordTitle"></h2>
@@ -155,10 +226,25 @@
                 <input id="userConfirmPassword" type="password" autocomplete="new-password"
                        required maxlength="128">
               </div>
-              <button id="saveUserPasswordBtn" type="submit" class="primary">保存密码</button>
-              <button id="cancelUserPasswordBtn" type="button">取消</button>
+              <div class="form-actions">
+                <button id="saveUserPasswordBtn" type="submit" class="primary">保存密码</button>
+                <button id="cancelUserPasswordBtn" type="button">取消</button>
+              </div>
               <div id="userPasswordMsg" class="msg" role="status"></div>
             </form>
+          </dialog>
+          <dialog id="userWorkDialog">
+            <h2 id="userWorkTitle"></h2>
+            <div class="form-row inline">
+              <label>开始</label><input type="date" id="userWorkFrom">
+              <label>结束</label><input type="date" id="userWorkTo">
+              <button id="queryUserWork" type="button" class="primary">查询</button>
+            </div>
+            <div id="userWorkMeta" class="report-meta"></div>
+            <div id="userWorkList"></div>
+            <div class="form-actions">
+              <button id="closeUserWorkBtn" type="button">关闭</button>
+            </div>
           </dialog>
         </div>
       </div>

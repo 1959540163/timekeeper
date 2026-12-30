@@ -59,11 +59,6 @@ def normalize_cost_factor(value):
 
 WEEKDAY_CN = ["一", "二", "三", "四", "五", "六", "日"]
 
-# 异表工时口径：
-#   "all"    = 当天所有项目总工时（默认，符合「工作时长异表」语义）
-#   "branch" = 仅当前导出分支内的工时（改成这个即可切换）
-ANOMALY_HOURS_BASE = "all"
-
 
 # ---------------- 时间窗口 ----------------
 def last_complete_week(today=None):
@@ -81,16 +76,18 @@ def week_days(monday):
     return [monday + timedelta(days=i) for i in range(7)]
 
 
-def allowed_dates(today=None):
+def allowed_dates(today=None, conn=None):
     """可补录日期：上一周整周 + 本周一至今天（更早不允许补录）。
 
-    每项含 date / week_start / week_label / label，供前端生成有限下拉。
+    每项含 date / week_start / week_label / label / is_workday（按工作日历判断），
+    供前端生成有限下拉与默认展开的填报日期。
     """
     today = today or date.today()
     if isinstance(today, str):
         today = date.fromisoformat(today)
     last_monday, _ = last_complete_week(today)
     this_monday = today - timedelta(days=today.weekday())
+    cal = work_calendar_map(conn) if conn is not None else {}
 
     out = []
 
@@ -101,6 +98,7 @@ def allowed_dates(today=None):
             "week_start": week_start.isoformat(),
             "week_label": week_label,
             "weekday": wd,
+            "is_workday": _calendar_workday(d, cal),
             "label": f"{week_label}{wd} {d.isoformat()}",
         })
 
@@ -139,9 +137,10 @@ def parse_week_start(week_start, today=None):
 PERMISSIONS = {
     "submit_report":   (ROLE_STAFF, ROLE_LEADER, ROLE_MANAGER, ROLE_ADMIN),
     "edit_tree":       (ROLE_LEADER, ROLE_MANAGER, ROLE_ADMIN),  # Leader/Manager/Admin 均可管项目
-    "view_summary":    (ROLE_LEADER, ROLE_MANAGER, ROLE_ADMIN),
+    "view_summary":    (ROLE_STAFF, ROLE_LEADER, ROLE_MANAGER, ROLE_ADMIN),  # 所有人可看，范围见 summary_visible_ids
     "export_summary":  (ROLE_MANAGER, ROLE_ADMIN),
     "manage_user":     (ROLE_MANAGER, ROLE_ADMIN),  # 用户管理（含角色与汇报关系）
+    "manage_calendar": (ROLE_MANAGER, ROLE_ADMIN),  # 工作日历维护（放假/调休上班）
     "manage_leader":   (ROLE_MANAGER, ROLE_ADMIN),  # 兼容旧调用名
     "manage_employee": (ROLE_ADMIN,),
     "view_missing":    (ROLE_LEADER, ROLE_MANAGER, ROLE_ADMIN),  # Staff 无缺失/提醒功能
@@ -295,18 +294,85 @@ def delete_employee(conn, employee_id):
     conn.execute("UPDATE employees SET leader_id = NULL WHERE leader_id = ?", (employee_id,))
 
 
+# ---------------- 工作日历 ----------------
+# 只存例外：holiday=放假（工作日变休息），workday=调休上班（周末变工作日）；其余按周一~周五默认
+CAL_HOLIDAY = "holiday"
+CAL_WORKDAY = "workday"
+
+
+def work_calendar_map(conn):
+    """{date_str: kind} 的工作日历例外覆盖表。"""
+    return {r["date"]: r["kind"] for r in conn.execute("SELECT date, kind FROM work_calendar")}
+
+
+def _calendar_workday(d, cal):
+    """d 是否工作日：日历例外优先，否则周一~周五默认上班。"""
+    ds = d.isoformat()
+    if ds in cal:
+        return cal[ds] == CAL_WORKDAY
+    return d.weekday() < 5
+
+
+def is_workday(conn, d):
+    if isinstance(d, str):
+        d = date.fromisoformat(d)
+    return _calendar_workday(d, work_calendar_map(conn))
+
+
+def list_calendar(conn):
+    rows = conn.execute("SELECT date, kind FROM work_calendar ORDER BY date").fetchall()
+    return [{"date": r["date"], "kind": r["kind"]} for r in rows]
+
+
+def set_calendar_day(conn, day, kind):
+    """维护一个日历例外：工作日只能设为放假，周末只能设为调休上班。"""
+    try:
+        d = date.fromisoformat(str(day))
+    except (TypeError, ValueError):
+        raise ValueError("日期格式无效，应为 YYYY-MM-DD")
+    if kind not in (CAL_HOLIDAY, CAL_WORKDAY):
+        raise ValueError("日期类型无效")
+    is_weekend = d.weekday() >= 5
+    if is_weekend and kind == CAL_HOLIDAY:
+        raise ValueError("周末本来就是休息日，无需设为放假")
+    if not is_weekend and kind == CAL_WORKDAY:
+        raise ValueError("工作日本来就是上班日，无需设为调休上班")
+    conn.execute(
+        "INSERT INTO work_calendar(date, kind) VALUES (?, ?) "
+        "ON CONFLICT(date) DO UPDATE SET kind = excluded.kind",
+        (d.isoformat(), kind),
+    )
+    conn.commit()
+
+
+def clear_calendar_day(conn, day):
+    try:
+        d = date.fromisoformat(str(day))
+    except (TypeError, ValueError):
+        raise ValueError("日期格式无效，应为 YYYY-MM-DD")
+    conn.execute("DELETE FROM work_calendar WHERE date = ?", (d.isoformat(),))
+    conn.commit()
+
+
 # ---------------- 缺失/提醒可见范围 ----------------
+def admin_employee_ids(conn):
+    """所有带 admin 角色的员工 id（含已删除历史账号）：admin 不参与任何统计口径。"""
+    return {r["id"] for r in conn.execute("SELECT id, role FROM employees")
+            if ROLE_ADMIN in roles_of(r["role"])}
+
+
 def scope_employee_ids(conn, viewer):
     """返回查看者在缺失/提醒页面可见的员工 id 集合。
 
     Admin：所有在职用户；Manager：所有在职非 Admin 用户（普通员工 + Leader + 其他 Manager）；
     Leader：leader_id 指向本人的在职用户；Staff：空集合（无此功能）。
-    离职 / 休假用户（active=0）一律跳过，不进入缺失与提醒。
+    离职 / 休假用户（active=0）一律跳过，不进入缺失与提醒；admin 账号在任何口径下都不列入。
     """
     vroles = roles_of(viewer["role"] if isinstance(viewer, dict) else viewer)
+    admins = admin_employee_ids(conn)
     if ROLE_ADMIN in vroles:
         return {r["id"] for r in conn.execute(
-            "SELECT id FROM employees WHERE active = 1").fetchall()}
+            "SELECT id FROM employees WHERE active = 1").fetchall()} - admins
     if ROLE_MANAGER in vroles:
         all_emps = conn.execute("SELECT id, role FROM employees WHERE active = 1").fetchall()
         return {r["id"] for r in all_emps if ROLE_ADMIN not in roles_of(r["role"])}
@@ -315,8 +381,24 @@ def scope_employee_ids(conn, viewer):
         if vid is None:
             return set()
         return {r["id"] for r in conn.execute(
-            "SELECT id FROM employees WHERE leader_id = ? AND active = 1", (vid,)).fetchall()}
+            "SELECT id FROM employees WHERE leader_id = ? AND active = 1", (vid,)).fetchall()
+        } - admins
     return set()
+
+
+def summary_visible_ids(conn, viewer):
+    """周报汇总可见范围：Manager/Admin 全部（None）；Leader 本人 + 直接下属；Staff 仅本人。"""
+    vroles = roles_of(viewer["role"] if isinstance(viewer, dict) else viewer)
+    if ROLE_ADMIN in vroles or ROLE_MANAGER in vroles:
+        return None
+    vid = viewer["id"] if isinstance(viewer, dict) else None
+    if vid is None:
+        return set()
+    ids = {vid}
+    if ROLE_LEADER in vroles:
+        ids |= {r["id"] for r in conn.execute(
+            "SELECT id FROM employees WHERE leader_id = ?", (vid,)).fetchall()}
+    return ids
 
 
 # ---------------- 项目树 ----------------
@@ -474,7 +556,7 @@ def _insert_record(conn, employee_id, work_date, node_id, description, hours,
         (employee_id, work_date, node_id, path, description, hours, work_type,
          1 if overtime_ok else 0),
     )
-    if after < STANDARD_HOURS:
+    if after < STANDARD_HOURS and _calendar_workday(d, work_calendar_map(conn)):
         msg = f"已保存。当日累计 {after:g}h，不足 {STANDARD_HOURS:g}h"
     elif after > STANDARD_HOURS:
         msg = f"已保存。当日累计 {after:g}h（已确认超时）"
@@ -620,7 +702,8 @@ def _sync_records(conn, employee_id, days, records, overtime_ok=False, delete_id
         parts.append(f"删除 {len(delete_ids)} 条")
     message = "已保存：" + ("、".join(parts) if parts else "无变更")
     short = sum(1 for day in affected
-                if counts.get(day, 0) and totals[day] < STANDARD_HOURS)
+                if counts.get(day, 0) and totals[day] < STANDARD_HOURS
+                and _calendar_workday(date.fromisoformat(day), work_calendar_map(conn)))
     if short:
         message += f"。其中 {short} 天累计不足 {STANDARD_HOURS:g}h"
     return {"saved": True, "message": message}
@@ -628,7 +711,7 @@ def _sync_records(conn, employee_id, days, records, overtime_ok=False, delete_id
 
 def submit_week(conn, employee_id, week_start, records, overtime_ok=False, delete_ids=None):
     """保存所选周的工作记录（按差异同步，见 _sync_records）。"""
-    days = {item["date"] for item in allowed_dates() if item["week_start"] == week_start}
+    days = {item["date"] for item in allowed_dates(conn=conn) if item["week_start"] == week_start}
     if not days:
         raise ValueError("请选择本周或上周")
     return _sync_records(conn, employee_id, days, records, overtime_ok, delete_ids,
@@ -690,7 +773,7 @@ def update_record(conn, record_id, employee_id, work_date, node_id, description,
     )
     conn.commit()
 
-    if after < STANDARD_HOURS:
+    if after < STANDARD_HOURS and _calendar_workday(date.fromisoformat(work_date), work_calendar_map(conn)):
         msg = f"已保存。当日累计 {after:g}h，不足 {STANDARD_HOURS:g}h"
     elif after > STANDARD_HOURS:
         msg = f"已保存。当日累计 {after:g}h（已确认超时）"
@@ -715,17 +798,21 @@ def missing_report(conn, week_start=None, today=None, viewer=None):
     viewer 不为空时，仅返回其可见范围内的员工缺失信息。"""
     monday = parse_week_start(week_start, today)
     sunday = monday + timedelta(days=6)
-    days = [d.isoformat() for d in week_days(monday)]
+    cal = work_calendar_map(conn)
+    days = [d.isoformat() for d in week_days(monday) if _calendar_workday(d, cal)]
 
     employees = list_employees(conn)
+    admins = admin_employee_ids(conn)
+    employees = [e for e in employees if e["id"] not in admins]
     if viewer is not None:
         scope = scope_employee_ids(conn, viewer)
         employees = [e for e in employees if e["id"] in scope]
     rows = conn.execute(
         """SELECT DISTINCT employee_id, work_date FROM work_records
            WHERE work_date >= ? AND work_date <= ?""",
-        (days[0], days[-1]),
-    ).fetchall()
+        (days[0] if days else monday.isoformat(),
+         days[-1] if days else sunday.isoformat()),
+    ).fetchall() if days else []
     submitted = {(r["employee_id"], r["work_date"]) for r in rows}
 
     items = []
@@ -769,16 +856,23 @@ def log_reminders(conn, week_start, employee_ids):
 
 
 # ---------------- 汇总数据 ----------------
-def weekly_summary(conn, branch_node_id=None, week_start=None, today=None):
+def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, employee_ids=None):
     """
     返回结构化汇总：
-      days: [{date, employees:[{emp_no, name, groups:[{path, records:[...]}]}]}]
-      anomalies: [{emp_no, name, items:[{date, delta}]}]
+      days: [{date, employees:[{employee_id, emp_no, name, delta, groups:[{path, records:[...]}]}]}]
+            delta 仅选中分支时给出，否则为 None：
+            周一~周五 = 当日分支内工时 − 8h；周六日 = 当日分支内工时（全部算 +xh）
+      anomalies: [{date, items:[{employee_id, emp_no, name, delta}]}]  # 底部异表，只含工作日：
+            选分支：当天不在所选分支的人（有提交→−分支外工时，0h 提交如 0h 请假→−8h；
+            在职且无提交→−8h）；全部分支：当天无任何提交的在职成员→−8h；Admin 账号不列
+      employee_ids: None 表示不限（Manager/Admin）；否则只含这些员工的正文与异表
     """
+    scope_ids = None if employee_ids is None else {int(x) for x in employee_ids}
     monday = parse_week_start(week_start, today)
     sunday = monday + timedelta(days=6)
     days = week_days(monday)
     date_from, date_to = days[0].isoformat(), days[-1].isoformat()
+    cal = work_calendar_map(conn)
 
     if branch_node_id:
         node_ids = descendant_ids(conn, int(branch_node_id))
@@ -796,12 +890,28 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None):
         "WHERE r.work_date >= ? AND r.work_date <= ?"
     )
     args = [date_from, date_to]
+    # admin 账号不参与统计：其提交记录一律不进入周报正文与异表
+    admins = admin_employee_ids(conn)
+    if admins:
+        ph = ",".join("?" for _ in admins)
+        sql += f" AND r.employee_id NOT IN ({ph})"
+        args.extend(sorted(admins))
     if node_ids:
         ph = ",".join("?" for _ in node_ids)
         sql += f" AND r.node_id IN ({ph})"
         args.extend(node_ids)
-    sql += " ORDER BY r.work_date, e.emp_no, r.id"
-    rows = conn.execute(sql, args).fetchall()
+    if scope_ids is not None:
+        if not scope_ids:
+            sql = None  # 空范围直接没有记录
+        else:
+            ph = ",".join("?" for _ in sorted(scope_ids))
+            sql += f" AND r.employee_id IN ({ph})"
+            args.extend(sorted(scope_ids))
+    if sql is None:
+        rows = []
+    else:
+        sql += " ORDER BY r.work_date, e.emp_no, r.id"
+        rows = conn.execute(sql, args).fetchall()
 
     # 按 日期 -> 员工 -> 项目路径 分组
     day_map = {}
@@ -841,54 +951,78 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None):
             for path in sorted(e["groups"], key=lambda p: tree_order.get(p, 9999)):
                 display = path[len(prefix):] if prefix and path.startswith(prefix) else path
                 groups.append({"path": display, "records": e["groups"][path]})
+            day_hours = sum(rec["hours"] for recs in e["groups"].values() for rec in recs)
+            if node_ids:
+                # 非工作日（周末/放假）工作全部算加班 +xh；工作日与 8h 判差
+                delta = day_hours if not _calendar_workday(d, cal) else day_hours - STANDARD_HOURS
+                delta = round(delta, 2)
+            else:
+                delta = None
             employees.append({
                 "employee_id": eid,
                 "emp_no": e["emp_no"],
                 "name": e["name"],
+                "delta": delta,
                 "groups": groups,
             })
         out_days.append({"date": ds, "employees": employees})
 
-    # 异表：只统计「当天在导出分支下有提交记录」的员工-日期组合
-    # 完全没提交的日子属于「缺失」，由 missing_report 负责，不重复进异表
+    # 底部异表（按日期）：工作日（含调休）才统计，周末/放假不判缺失
+    # 选分支：当天不在该分支的人（有提交但都在分支外 → −当天全部工时；0h 提交如 0h 请假 → −8h；
+    #         在职且当天无任何提交 → −8h）
+    # 全部分支：只列当天没有任何提交的在职成员（→ −8h），保证没填周报的人也能在汇总里看到
+    # Admin 账号不列（管理用户不参与填报考核）
+    anomalies = []
+    submitted = conn.execute(
+        "SELECT employee_id, work_date, SUM(hours) AS h FROM work_records "
+        "WHERE work_date >= ? AND work_date <= ? GROUP BY employee_id, work_date",
+        (date_from, date_to),
+    ).fetchall()
+    # rows 已限定在分支内，直接得到「当天在分支里有记录」的员工-日期
     branch_pairs = {(r["employee_id"], r["work_date"]) for r in rows}
-
-    if ANOMALY_HOURS_BASE == "branch":
-        hours_rows = conn.execute(
-            "SELECT employee_id, work_date, SUM(hours) AS h FROM work_records "
-            "WHERE work_date >= ? AND work_date <= ? AND node_id IN (" +
-            ",".join("?" for _ in node_ids or [0]) + ") GROUP BY employee_id, work_date",
-            [date_from, date_to] + list(node_ids or []),
-        ).fetchall()
-    else:
-        hours_rows = conn.execute(
-            "SELECT employee_id, work_date, SUM(hours) AS h FROM work_records "
-            "WHERE work_date >= ? AND work_date <= ? GROUP BY employee_id, work_date",
-            (date_from, date_to),
-        ).fetchall()
-    hours_map = {(r["employee_id"], r["work_date"]): r["h"] for r in hours_rows}
-
-    # 历史汇总不受在职状态影响：离职/休假员工的历史记录与异表差异照常展示
+    total_day = {(r["employee_id"], r["work_date"]): (r["h"] or 0) for r in submitted}
+    active_ids = {e["id"] for e in list_employees(conn)}
+    # 历史汇总不受在职状态影响：离职/休假员工的历史提交照常列入
     employees_by_id = {e["id"]: e for e in list_employees(conn, active_only=False,
                                                          include_deleted=True)}
-    anomaly_by_emp = {}
-    for eid, ds in sorted(branch_pairs,
-                          key=lambda p: (employees_by_id.get(p[0], {}).get("emp_no", 0), p[1])):
-        emp = employees_by_id.get(eid)
-        if not emp:
+    admin_ids = admins
+    pool_ids = (active_ids | {eid for eid, _ in total_day}) & set(employees_by_id)
+    pool = sorted((employees_by_id[i] for i in pool_ids - admin_ids),
+                  key=lambda e: e["emp_no"])
+    if scope_ids is not None:
+        pool = [e for e in pool if e["id"] in scope_ids]
+    for d in days:
+        if not _calendar_workday(d, cal):
             continue
-        h = hours_map.get((eid, ds), 0) or 0
-        delta = round(h - STANDARD_HOURS, 2)
-        if abs(delta) <= 1e-6:
-            continue
-        anomaly_by_emp.setdefault(eid, {
-            "employee_id": eid,
-            "emp_no": emp["emp_no"],
-            "name": emp["name"],
-            "items": [],
-        })["items"].append({"date": ds, "delta": delta})
-
-    anomalies = list(anomaly_by_emp.values())
+        ds = d.isoformat()
+        items = []
+        for emp in pool:
+            eid = emp["id"]
+            if node_ids:
+                if (eid, ds) in branch_pairs:
+                    continue  # 当天在分支内，已在正文中显示
+                if (eid, ds) in total_day:
+                    # 当天有提交但都不在分支内 → −分支外工时；0h 提交（如 0h 请假）按整天不在分支计
+                    delta = round(-total_day[(eid, ds)], 2)
+                    if abs(delta) <= 1e-6:
+                        delta = -STANDARD_HOURS
+                elif eid in active_ids:
+                    delta = -STANDARD_HOURS
+                else:
+                    continue  # 非在职且当天无提交，不提示缺失
+            else:
+                # 全部分支：当天有提交就不列；在职且当天无任何提交 → −8h
+                if (eid, ds) in total_day or eid not in active_ids:
+                    continue
+                delta = -STANDARD_HOURS
+            items.append({
+                "employee_id": eid,
+                "emp_no": emp["emp_no"],
+                "name": emp["name"],
+                "delta": delta,
+            })
+        if items:
+            anomalies.append({"date": ds, "items": items})
 
     return {
         "branch_name": branch_name,
@@ -950,10 +1084,16 @@ def project_hours_tree(conn, branch_node_id=None, date_from=None, date_to=None,
         ph = ",".join("?" for _ in ids)
         expr = ("COALESCE(SUM(r.hours * COALESCE(e.cost_factor, 1)), 0)"
                 if use_cost else "COALESCE(SUM(r.hours), 0)")
+        # admin 账号不参与统计
+        admins = admin_employee_ids(conn)
+        admin_clause, admin_args = "", []
+        if admins:
+            admin_clause = f" AND r.employee_id NOT IN ({','.join('?' for _ in admins)})"
+            admin_args = sorted(admins)
         sql = (f"SELECT r.node_id, {expr} AS h FROM work_records r "
                f"LEFT JOIN employees e ON e.id = r.employee_id "
-               f"WHERE r.node_id IN ({ph}){where} GROUP BY r.node_id")
-        for r in conn.execute(sql, ids + where_args):
+               f"WHERE r.node_id IN ({ph}){where}{admin_clause} GROUP BY r.node_id")
+        for r in conn.execute(sql, ids + where_args + admin_args):
             direct[r["node_id"]] = round(r["h"] or 0, 2)
 
     idset = set(ids)
@@ -1006,11 +1146,17 @@ def period_series(conn, node_id, period="day", date_from=None, date_to=None,
     where, where_args, df, dt = _date_clause(date_from, date_to)
     ph = ",".join("?" for _ in ids)
     expr = "r.hours * COALESCE(e.cost_factor, 1)" if use_cost else "r.hours"
+    # admin 账号不参与统计
+    admins = admin_employee_ids(conn)
+    admin_clause, admin_args = "", []
+    if admins:
+        admin_clause = f" AND r.employee_id NOT IN ({','.join('?' for _ in admins)})"
+        admin_args = sorted(admins)
     rows = conn.execute(
         f"SELECT r.work_date, {expr} AS h FROM work_records r "
         f"LEFT JOIN employees e ON e.id = r.employee_id "
-        f"WHERE r.node_id IN ({ph}){where}",
-        ids + where_args,
+        f"WHERE r.node_id IN ({ph}){where}{admin_clause}",
+        ids + where_args + admin_args,
     ).fetchall()
 
     buckets = {}
@@ -1034,3 +1180,140 @@ def period_series(conn, node_id, period="day", date_from=None, date_to=None,
         "series": series,
         "total_hours": round(sum(x["hours"] for x in series), 2),
     }
+
+
+def employee_project_hours(conn, employee_id, date_from=None, date_to=None):
+    """单名员工在各项目上的累计工时（按 project_path 快照分组，项目改名/删除不污染历史）。
+    """
+    emp = get_employee(conn, employee_id)
+    if not emp or emp["deleted_at"]:
+        raise ValueError("员工不存在")
+    where, where_args, df, dt = _date_clause(date_from, date_to)
+    rows = conn.execute(
+        "SELECT project_path, SUM(hours) AS hours, COUNT(*) AS record_count, "
+        "MIN(work_date) AS first_date, MAX(work_date) AS last_date "
+        "FROM work_records WHERE employee_id = ?" + where +
+        " GROUP BY project_path ORDER BY hours DESC, project_path",
+        [employee_id] + where_args,
+    ).fetchall()
+    items = [{
+        "project_path": r["project_path"],
+        "hours": round(r["hours"] or 0, 2),
+        "record_count": r["record_count"],
+        "first_date": r["first_date"], "last_date": r["last_date"],
+    } for r in rows]
+    return {
+        "employee": {"id": emp["id"], "emp_no": emp["emp_no"], "name": emp["name"]},
+        "date_from": df, "date_to": dt,
+        "items": items,
+        "total_hours": round(sum(x["hours"] for x in items), 2),
+    }
+
+
+def employee_records(conn, employee_id, date_from=None, date_to=None):
+    """单名员工的逐条工时记录（按日期 + 提交顺序），供用户管理页按天查看详细工作。"""
+    emp = get_employee(conn, employee_id)
+    if not emp or emp["deleted_at"]:
+        raise ValueError("员工不存在")
+    where, where_args, df, dt = _date_clause(date_from, date_to)
+    rows = conn.execute(
+        "SELECT id, work_date, project_path, description, hours, work_type "
+        "FROM work_records WHERE employee_id = ?" + where +
+        " ORDER BY work_date, id",
+        [employee_id] + where_args,
+    ).fetchall()
+    records = [dict(r) for r in rows]
+    return {
+        "employee": {"id": emp["id"], "emp_no": emp["emp_no"], "name": emp["name"]},
+        "date_from": df, "date_to": dt,
+        "records": records,
+        "total_hours": round(sum(r["hours"] for r in records), 2),
+    }
+
+
+# ---------------- 季度汇总（按项目分组，不按日期） ----------------
+def parse_quarter(quarter):
+    """解析 '2026Q4' → (start_date, end_date, '2026 Q4')，按自然季度。"""
+    s = str(quarter or "").strip().upper()
+    try:
+        y_s, q_s = s.split("Q")
+        year, q = int(y_s), int(q_s)
+    except ValueError:
+        raise ValueError("季度格式应为 YYYYQn，如 2026Q4")
+    if q not in (1, 2, 3, 4) or not 2000 <= year <= 2100:
+        raise ValueError("季度超出范围: %s" % quarter)
+    start_month = (q - 1) * 3 + 1
+    start = date(year, start_month, 1)
+    next_q = date(year + (start_month > 9 and 1 or 0), (start_month + 2) % 12 + 1, 1)
+    return start, next_q - timedelta(days=1), f"{year} Q{q}"
+
+
+def _split_desc_lines(description):
+    """把描述按换行拆成非空行（与导出器的 desc_lines 一致）。"""
+    if description is None:
+        return []
+    text = str(description).replace("\r\n", "\n").replace("\r", "\n")
+    return [line.strip() for line in text.split("\n") if line.strip()]
+
+
+def quarter_summary(conn, branch_node_id=None, quarter=None, employee_ids=None):
+    """整季度汇总，按项目分组（不按日期）：项目 → 员工 → 描述行。
+
+    projects: [{path, employees: [{employee_id, emp_no, name, items: [行]}]}]
+    employee_ids: None 表示不限（Manager/Admin）；否则只含这些员工。
+    """
+    start, end, label = parse_quarter(quarter)
+    date_from, date_to = start.isoformat(), end.isoformat()
+    scope_ids = None if employee_ids is None else {int(x) for x in employee_ids}
+
+    if branch_node_id:
+        node_ids = descendant_ids(conn, int(branch_node_id))
+        branch = conn.execute(
+            "SELECT * FROM project_nodes WHERE id = ?", (int(branch_node_id),)
+        ).fetchone()
+        branch_name = branch["name"] if branch else "全部"
+    else:
+        node_ids = None
+        branch_name = "全部"
+
+    sql = ("SELECT r.employee_id, r.project_path, r.description, e.emp_no, e.name AS employee_name "
+           "FROM work_records r JOIN employees e ON e.id = r.employee_id "
+           "WHERE r.work_date >= ? AND r.work_date <= ?")
+    args = [date_from, date_to]
+    if node_ids:
+        ph = ",".join("?" for _ in node_ids)
+        sql += f" AND r.node_id IN ({ph})"
+        args.extend(node_ids)
+    if scope_ids is not None:
+        if not scope_ids:
+            return {"branch_name": branch_name, "quarter": label,
+                    "date_from": date_from, "date_to": date_to, "projects": []}
+        ph = ",".join("?" for _ in scope_ids)
+        sql += f" AND r.employee_id IN ({ph})"
+        args.extend(sorted(scope_ids))
+    sql += " ORDER BY r.work_date, e.emp_no, r.id"
+    rows = conn.execute(sql, args).fetchall()
+
+    by_project = {}
+    for r in rows:
+        lines = _split_desc_lines(r["description"])
+        if not lines:
+            continue
+        project = by_project.setdefault(r["project_path"], {})
+        emp = project.setdefault(r["employee_id"], {
+            "employee_id": r["employee_id"], "emp_no": r["emp_no"],
+            "name": r["employee_name"], "items": [],
+        })
+        emp["items"].extend(lines)
+
+    tree_order = {n["path"]: i for i, n in enumerate(db.all_nodes(conn))}
+    prefix = branch_name + "/" if branch_node_id else ""
+    projects = []
+    for path in sorted(by_project, key=lambda p: (tree_order.get(p, 9999), p)):
+        display = path[len(prefix):] if prefix and path.startswith(prefix) else path
+        employees = [by_project[path][eid]
+                     for eid in sorted(by_project[path], key=lambda k: by_project[path][k]["emp_no"])]
+        projects.append({"path": display, "employees": employees})
+
+    return {"branch_name": branch_name, "quarter": label,
+            "date_from": date_from, "date_to": date_to, "projects": projects}

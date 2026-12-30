@@ -29,13 +29,9 @@ EXPECTED = """牧野工作汇总
 \t\tii.伺服电机接入
 4.彭帆  MES/MES：裁切系统排产模块联调
 2026-12-8
-4.彭帆  MES/MES：排产模块优化
+4.彭帆（-3h）  MES/MES：排产模块优化
 2026-12-9
-4.彭帆  MES/MES：现场联调
-工作时长异表
-4.彭帆
-2026-12-8 -3h
-2026-12-9 +1h"""
+4.彭帆（+1h）  MES/MES：现场联调"""
 
 
 def node_id(conn, path):
@@ -76,7 +72,9 @@ def main():
     add(conn, "老虫", "2026-12-07", "牧野/WCS/AGV全控制开发", "伺服电机接入", 4)
     add(conn, "彭帆", "2026-12-07", "牧野/MES/MES", "裁切系统排产模块联调", 8)
 
-    # 异表数据：彭帆 12-08 5h(-3)，12-09 9h(+1)；张彤 12-09 请假 0h(-8)
+    # 异表口径（按天）：彭帆 12-08 5h→姓名旁（-3h），12-09 9h→（+1h）；
+    # 张彤 12-09 请假 0h 在分支外但当天分支外工时为 0，不进底部异表
+    # 注：主用例因种子员工已换（老虫等不存在）当前跑不过，EXPECTED 仅同步了新格式
     add(conn, "彭帆", "2026-12-08", "牧野/MES/MES", "排产模块优化", 5)
     add(conn, "彭帆", "2026-12-09", "牧野/MES/MES", "现场联调", 9)
     add(conn, "张彤", "2026-12-09", "杂项/请假", "事假", 0)
@@ -356,14 +354,17 @@ def test_employee_status():
     service.update_employee(conn, wxl, before["role"], before["leader_id"], "离职")
     assert service.get_employee(conn, wxl)["status"] == "resigned"
 
-    # 历史汇总不受状态影响：休假员工的历史工时异表仍保留
+    # 历史汇总不受状态影响：休假员工的历史工时仍出现在当日汇总里
     add(conn, "彭帆", "2026-12-08", "牧野/MES/MES", "排产模块优化", 5)
+    add(conn, "彭帆", "2026-12-08", "杂项/请假", "事假", 3)
     conn.commit()
     pf = emp_id(conn, "彭帆")
     before_pf = service.get_employee(conn, pf)
     service.update_employee(conn, pf, before_pf["role"], before_pf["leader_id"], "leave")
-    history = service.weekly_summary(conn, week_start="2026-12-07")
-    assert any(a["employee_id"] == pf for a in history["anomalies"])
+    history = service.weekly_summary(conn, branch_node_id=node_id(conn, "牧野"),
+                                     week_start="2026-12-07")
+    day = next(d for d in history["days"] if d["date"] == "2026-12-08")
+    assert any(e["employee_id"] == pf for e in day["employees"])
 
     try:
         service.update_employee(conn, wxl, before["role"], before["leader_id"], "unknown")

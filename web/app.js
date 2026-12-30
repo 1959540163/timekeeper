@@ -3,6 +3,19 @@ let bootstrap = null;
 let sessionToken = '';
 let currentRows = [];
 
+// 登录令牌缓存：刷新页面后自动恢复登录，退出或失效时清除
+const SESSION_KEY = 'timekeeper.session';
+function setSessionToken(token) {
+  sessionToken = token || '';
+  try {
+    if (sessionToken) localStorage.setItem(SESSION_KEY, sessionToken);
+    else localStorage.removeItem(SESSION_KEY);
+  } catch (_) { /* 隐私模式等场景下降级为仅内存会话 */ }
+}
+function cachedSessionToken() {
+  try { return localStorage.getItem(SESSION_KEY) || ''; } catch (_) { return ''; }
+}
+
 const $ = id => document.getElementById(id);
 
 // 支持挂在反向代理子路径下（如 IIS 的 /timekeeper），自动识别当前路径前缀
@@ -28,6 +41,22 @@ async function api(path, opts = {}) {
 function msg(el, text, ok) {
   el.textContent = text;
   el.className = 'msg ' + (ok ? 'ok' : 'err');
+}
+
+// 全局轻提示（顶部浮层，自动消失）；登录前的错误仍用 loginMsg 留在表单下方
+let toastTimer = null;
+function toast(text, ok = true) {
+  let el = $('toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast';
+    el.setAttribute('role', 'status');
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  el.className = (ok ? 'ok' : 'err') + ' show';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
 }
 
 // 页面内确认：替代 window.confirm（部分内嵌预览面板会拦截原生弹窗）
@@ -76,12 +105,44 @@ async function init() {
   const { employees } = await api('/api/bootstrap');
   const sel = $('loginSelect');
   sel.replaceChildren(...employees.map(e => new Option(`${e.emp_no}. ${e.name}`, e.id)));
+  await restoreSession();
+}
+
+// 用缓存的令牌恢复登录态；令牌失效（过期/改密/服务重启）则清缓存留在登录页
+async function restoreSession() {
+  const token = cachedSessionToken();
+  if (!token) return false;
+  sessionToken = token;
+  try {
+    const { employee } = await api('/api/me');
+    bootstrap = await api('/api/bootstrap');
+    enterApp(employee);
+    return true;
+  } catch (_) {
+    setSessionToken('');
+    return false;
+  }
 }
 
 function initEmployeeForms() {
   $('missingWeek').value = bootstrap.week.week_start;
   $('summaryWeek').value = bootstrap.week.week_start;
+  initQuarterSelect();
   fillNodes();
+}
+
+// 季度汇总下拉：最近 8 个自然季度，默认当前季度
+function initQuarterSelect() {
+  const now = new Date();
+  let y = now.getFullYear();
+  let q = Math.floor(now.getMonth() / 3) + 1;
+  const opts = [];
+  for (let i = 0; i < 8; i++) {
+    opts.push(`<option value="${y}Q${q}">${y} Q${q}</option>`);
+    q -= 1;
+    if (q === 0) { q = 4; y -= 1; }
+  }
+  $('quarterSelect').innerHTML = opts.join('');
 }
 
 // 仅为展示计算层级编号（1 / 1.1 / 1.1.1），不写入数据，不影响项目名与记录快照
@@ -110,6 +171,7 @@ function nodeOptions(placeholder) {
 function fillNodes() {
   $('parentNode').innerHTML = nodeOptions('（根节点）');
   $('branchSelect').innerHTML = nodeOptions('（全部分支）');
+  $('quarterBranchSelect').innerHTML = nodeOptions('（全部分支）');
   $('reportBranch').innerHTML = nodeOptions('（全部项目）');
   $('trendNode').innerHTML = nodeOptions(null);
   renderNodeTree();
@@ -160,6 +222,12 @@ $('loginForm').onsubmit = async event => {
     $('loginBtn').disabled = false;
     $('loginPassword').value = '';
   }
+  setSessionToken(sessionToken);
+  enterApp(emp);
+};
+
+// 登录成功（含刷新后恢复会话）后进入主界面
+function enterApp(emp) {
   $('loginMsg').textContent = '';
   if (me?.id !== emp.id) {
     initEmployeeForms();
@@ -172,6 +240,7 @@ $('loginForm').onsubmit = async event => {
   me = emp;
   closePasswordForm();
   $('loginForm').hidden = true;
+  $('loginPanel').hidden = true;
   $('changePasswordBtn').hidden = false;
   $('logoutBtn').hidden = false;
   const roleLabel = myRoles().join('+') || 'staff';
@@ -179,12 +248,11 @@ $('loginForm').onsubmit = async event => {
   $('loginHint').style.display = 'none';
   $('tabs').style.display = 'flex';
   $('main').style.display = 'block';
-  // 缺失与提醒：Staff 无此功能；周报汇总/管理：leader 及以上
+  // 缺失与提醒/统计报表/管理：leader 及以上；周报汇总：所有人（后端按角色限定可见范围）
   const canViewMissing = ['leader', 'manager', 'admin'].some(r => myHas(r));
   document.querySelectorAll('#tabs button').forEach(b => {
     let show = true;
-    if (b.dataset.tab === 'missing') show = canViewMissing;
-    else if (['summary', 'reports', 'admin'].includes(b.dataset.tab)) show = canViewMissing;
+    if (b.dataset.tab === 'missing' || ['reports', 'admin'].includes(b.dataset.tab)) show = canViewMissing;
     b.style.display = show ? '' : 'none';
   });
   // 管理页子Tab：用户管理仅 manager/admin 可见；无权限用户默认停在项目管理
@@ -192,16 +260,16 @@ $('loginForm').onsubmit = async event => {
   userTab.style.display = myCanManageUser() ? '' : 'none';
   switchSubTab('projects');
   document.querySelector('#tabs button[data-tab="records"]').click();
-};
+}
 
 $('logoutBtn').onclick = async () => {
   $('logoutBtn').disabled = true;
   try {
     await api('/api/logout', { method: 'POST' });
-    sessionToken = '';
+    setSessionToken('');
     window.location.reload();
   } catch (e) {
-    msg($('loginMsg'), e.message, false);
+    toast(e.message, false);
     $('logoutBtn').disabled = false;
   }
 };
@@ -234,9 +302,9 @@ $('passwordForm').onsubmit = async event => {
     const result = await api('/api/password', { method: 'POST', body: {
       current_password: $('currentPassword').value, new_password: newPassword,
     } });
-    if (token === sessionToken) sessionToken = result.token;
+    if (token === sessionToken) setSessionToken(result.token);
     closePasswordForm();
-    msg($('loginMsg'), '密码已修改', true);
+    toast('密码已修改', true);
   } catch (e) {
     msg($('passwordMsg'), e.message, false);
   } finally {
@@ -253,6 +321,11 @@ document.querySelectorAll('#tabs button').forEach(b => {
     $('tab-' + b.dataset.tab).style.display = 'block';
     if (b.dataset.tab === 'records') loadRecords();
     if (b.dataset.tab === 'weekly') {
+      // 本次会话改过工作日历后重建表单，默认展开日期随之更新
+      if (calendarDirty) {
+        calendarDirty = false;
+        initWeekForm();
+      }
       refreshProjectSelects();
       // 进入每周填报时刷新所选周：有未保存改动则保留，避免误清
       const group = currentWeekGroup();
@@ -261,8 +334,9 @@ document.querySelectorAll('#tabs button').forEach(b => {
       }
     }
     if (b.dataset.tab === 'missing') loadMissing();
-    if (b.dataset.tab === 'summary') loadSummary();
+    if (b.dataset.tab === 'summary') switchSummarySubTab(summarySubTab);
     if (b.dataset.tab === 'reports') switchReportSubTab('hours');
+    if (b.dataset.tab === 'calendar') loadCalendar();
     if (b.dataset.tab === 'admin') {
       switchSubTab('projects');
     }
@@ -312,12 +386,12 @@ function initWeekForm() {
     $('fillWeek').add(new Option(`${days[0].week_label}（${start} 至 ${days.at(-1).date}）`, start));
     const group = document.createElement('div');
     group.dataset.week = start;
-    for (const day of days.filter(day => !['六', '日'].includes(day.weekday))) {
+    for (const day of days.filter(day => day.is_workday)) {
       group.append(createWeekDay(day, null));
     }
     const weekend = document.createElement('div');
     weekend.className = 'form-row inline';
-    for (const day of days.filter(day => ['六', '日'].includes(day.weekday))) {
+    for (const day of days.filter(day => !day.is_workday)) {
       addWeekendButton(group, weekend, day);
     }
     if (weekend.children.length) group.append(weekend);
@@ -353,12 +427,11 @@ async function loadWeekIntoForm(week) {
   weekend.className = 'form-row inline';
   for (const day of days) {
     const records = byDate[day.date] || [];
-    const isWeekend = ['六', '日'].includes(day.weekday);
-    if (isWeekend && !records.length) {
+    if (!day.is_workday && !records.length) {
       addWeekendButton(group, weekend, day);
       continue;
     }
-    // 周末若已有记录也自动展开该天
+    // 非工作日（周末/放假）若已有记录也自动展开该天
     group.append(createWeekDay(day, records));
   }
   if (weekend.children.length) group.append(weekend);
@@ -421,6 +494,90 @@ function showSelectedWeek() {
 }
 
 $('fillWeek').onchange = showSelectedWeek;
+
+// ---------- 粘贴填充：把总结出的工作描述 JSON 填入当前周的对应日期 ----------
+function ensureWeekDaySection(group, meta) {
+  let section = group.querySelector(`.week-day[data-date="${meta.date}"]`);
+  if (section) return section;
+  section = createWeekDay(meta, null);
+  const weekend = [...group.children].find(child => child.classList.contains('form-row'));
+  if (weekend) [...weekend.children].find(btn => btn.textContent.includes(meta.date))?.remove();
+  group.insertBefore(section, weekend || null);
+  return section;
+}
+
+function dayBlankRow(section) {
+  return [...section.querySelectorAll('.week-row')].find(row =>
+    !row.dataset.recordId && !row.querySelector('select').value &&
+    !row.querySelector('textarea').value.trim() && row.querySelector('input').value === '');
+}
+
+// 当天是否已有「已填」的行：服务端回填的记录、或选过项目/填过描述/工时的行
+function dayHasFilledRows(section) {
+  return [...section.querySelectorAll('.week-row')].some(row =>
+    row.dataset.recordId || row.querySelector('select').value ||
+    row.querySelector('textarea').value.trim() || row.querySelector('input').value !== '');
+}
+
+function applyPasteFill(text) {
+  let data;
+  try { data = JSON.parse(text); } catch { return { error: 'JSON 解析失败，请检查粘贴内容是否完整' }; }
+  const items = Array.isArray(data) ? data : (data && Array.isArray(data.records) ? data.records : null);
+  if (!items) return { error: '格式不正确：需要 {"records":[{"date":"YYYY-MM-DD","description":"..."}]}' };
+  const week = $('fillWeek').value;
+  const group = currentWeekGroup();
+  const metaByDate = Object.fromEntries(bootstrap.allowed_dates.map(d => [d.date, d]));
+  let filled = 0, dup = 0, bad = 0, otherWeek = 0, outOfRange = 0, noProject = 0;
+  for (const item of items) {
+    const date = String((item && item.date) || '').trim();
+    // description 里的「；」分点转成换行 → 系统按多行描述渲染成 i./ii. 编号
+    const description = String((item && item.description) || '').trim()
+      .split('；').map(s => s.trim()).filter(Boolean).join('\n');
+    const project = String((item && item.project) || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !description) { bad++; continue; }
+    const meta = metaByDate[date];
+    if (!meta) { outOfRange++; continue; }
+    if (meta.week_start !== week) { otherWeek++; continue; }
+    const section = ensureWeekDaySection(group, meta);
+    if ([...section.querySelectorAll('.week-row textarea')].some(t => t.value.trim() === description)) { dup++; continue; }
+    // 当天已有已填的行 → 新起一行追加在最后，不动已有行；当天全空才复用唯一的空白行
+    let row = dayHasFilledRows(section) ? null : dayBlankRow(section);
+    if (!row) {
+      addWeekRow(section);
+      row = section.querySelector('.week-rows').lastElementChild;
+    }
+    row.querySelector('textarea').value = description;
+    if (project) {
+      // project 写叶子路径（如 牧野/WCS/WCS后端）；找不到时也允许按节点名匹配
+      const node = bootstrap.nodes.find(n => n.path === project) ||
+                   bootstrap.nodes.find(n => n.name === project);
+      if (node) row.querySelector('select').value = String(node.id);
+      else noProject++;
+    }
+    filled++;
+  }
+  if (filled) group.dataset.dirty = '1';
+  const parts = [`已填入 ${filled} 条`];
+  if (dup) parts.push(`跳过重复 ${dup} 条`);
+  if (noProject) parts.push(`${noProject} 条项目名未匹配（下拉留空，请手选）`);
+  if (otherWeek) parts.push(`${otherWeek} 条属于其他周（请先切换「填报周」再粘贴）`);
+  if (outOfRange) parts.push(`${outOfRange} 条日期不在可填报范围（仅上周和本周）`);
+  if (bad) parts.push(`${bad} 条格式不对已忽略`);
+  return { message: parts.join('，') };
+}
+
+$('pasteFillBtn').onclick = () => {
+  $('pasteFillText').value = '';
+  $('pasteFillMsg').textContent = '';
+  $('pasteFillDialog').showModal();
+};
+$('pasteFillCancel').onclick = () => $('pasteFillDialog').close();
+$('pasteFillApply').onclick = () => {
+  const result = applyPasteFill($('pasteFillText').value);
+  if (result.error) { msg($('pasteFillMsg'), result.error, false); return; }
+  $('pasteFillDialog').close();
+  msg($('weekMsg'), `${result.message}；请检查项目并填写工时后提交`, true);
+};
 
 $('weekForm').onsubmit = async event => {
   event.preventDefault();
@@ -581,10 +738,175 @@ $('sendReminders').onclick = async () => {
 async function loadSummary() {
   const branch = $('branchSelect').value;
   const week = $('summaryWeek').value;
-  const r = await request(`/api/summary?branch_id=${branch}&week_start=${week}&format=text`);
-  if (!r.ok) { $('summaryText').textContent = '生成失败'; return; }
-  $('summaryText').textContent = await r.text();
+  const qs = `branch_id=${branch}&week_start=${week}`;
+  const [jr, tr] = await Promise.all([
+    request(`/api/summary?${qs}`),
+    request(`/api/summary?${qs}&format=text`),
+  ]);
+  if (!jr.ok) {
+    summaryModel = null;
+    $('summaryPeople').innerHTML = '';
+    $('summaryDetail').innerHTML = '<div class="hint">生成失败</div>';
+    $('summaryAnomalies').innerHTML = '';
+    $('summaryText').textContent = '生成失败';
+    return;
+  }
+  const summary = await jr.json();
+  summaryModel = buildSummaryModel(summary);
+  // 默认只勾选第一个员工；切换分支也不全选，需要更多员工手动勾选
+  summarySelected = new Set(summaryModel.people.slice(0, 1).map(p => p.employee_id));
+  renderSummary();
+  $('summaryText').textContent = tr.ok ? await tr.text() : '生成失败';
 }
+
+// 周报汇总结构化视图（左右双栏）：左列员工可多选，右侧显示所选员工的全周明细
+let summaryModel = null;
+let summarySelected = new Set();
+
+function buildSummaryModel(summary) {
+  const people = new Map();
+  const days = (summary.days || []).map(d => d.date);
+  for (const day of summary.days || []) {
+    for (const emp of day.employees) {
+      const groups = (emp.groups || []).map(g => ({
+        path: g.path,
+        records: (g.records || []).filter(r => descLines(r.description).length),
+      })).filter(g => g.records.length);
+      if (!groups.length) continue;
+      let row = people.get(emp.employee_id);
+      if (!row) {
+        row = { employee_id: emp.employee_id, emp_no: emp.emp_no, name: emp.name,
+                byDay: {}, total: 0, anomalies: [] };
+        people.set(emp.employee_id, row);
+      }
+      const hours = Math.round(groups.reduce((s, g) =>
+        s + g.records.reduce((a, r) => a + Number(r.hours || 0), 0), 0) * 100) / 100;
+      row.byDay[day.date] = { hours, delta: emp.delta ?? null, groups };
+      row.total = Math.round((row.total + hours) * 100) / 100;
+    }
+  }
+  for (const g of summary.anomalies || []) {
+    for (const item of g.items) {
+      let row = people.get(item.employee_id);
+      if (!row) {
+        row = { employee_id: item.employee_id, emp_no: item.emp_no, name: item.name,
+                byDay: {}, total: 0, anomalies: [] };
+        people.set(item.employee_id, row);
+      }
+      row.anomalies.push({ date: g.date, delta: item.delta });
+    }
+  }
+  const list = [...people.values()].sort((a, b) => a.emp_no - b.emp_no);
+  return { days, people: list, anomalies: summary.anomalies || [] };
+}
+
+function renderSummary() {
+  if (!summaryModel) return;
+  renderSummaryPeople();
+  renderSummaryDetail();
+  renderSummaryAnomalies();
+}
+
+function renderSummaryPeople() {
+  const el = $('summaryPeople');
+  if (!summaryModel.people.length) { el.innerHTML = '<div class="hint">该周没有工时记录</div>'; return; }
+  const allOn = summarySelected.size === summaryModel.people.length;
+  el.innerHTML = `<div class="summary-people-bar">
+      <span>已选 ${summarySelected.size}/${summaryModel.people.length}</span>
+      <button type="button" class="mini" id="summaryToggleAll">${allOn ? '清空' : '全选'}</button>
+    </div>` + summaryModel.people.map(p => {
+    const abn = p.anomalies.length
+      ? `<span class="summary-delta down">异表 ${p.anomalies.length}</span>` : '';
+    const on = summarySelected.has(p.employee_id);
+    return `<label class="summary-person${on ? ' active' : ''}">
+      <input type="checkbox" data-eid="${p.employee_id}"${on ? ' checked' : ''}>
+      <span class="sp-name">${esc(p.emp_no)}. ${esc(p.name)}</span>
+      <span class="sp-hours">${p.total}h</span>${abn}
+    </label>`;
+  }).join('');
+  el.querySelector('#summaryToggleAll').onclick = () => {
+    summarySelected = allOn
+      ? new Set()
+      : new Set(summaryModel.people.map(p => p.employee_id));
+    renderSummary();
+  };
+  el.querySelectorAll('.summary-person input').forEach(cb => {
+    cb.onchange = () => {
+      const id = Number(cb.dataset.eid);
+      if (cb.checked) summarySelected.add(id); else summarySelected.delete(id);
+      renderSummary();
+    };
+  });
+}
+
+function renderSummaryDetail() {
+  const el = $('summaryDetail');
+  if (!summaryModel.people.length) { el.innerHTML = '<div class="hint">该周没有工时记录</div>'; return; }
+  const people = summaryModel.people.filter(p => summarySelected.has(p.employee_id));
+  if (!people.length) { el.innerHTML = '<div class="hint">请勾选左侧要查看的员工</div>'; return; }
+  el.innerHTML = people.map(p => {
+    const blocks = [];
+    for (const date of summaryModel.days) {
+      const dayData = p.byDay[date];
+      const anoms = p.anomalies.filter(a => a.date === date);
+      const groups = dayData ? dayData.groups : [];
+      if (!groups.length && !anoms.length) continue;
+      const chip = dayData ? summaryDeltaChip(dayData.delta) : '';
+      const rows = groups.map(g => g.records.map(r => `<div class="work-row">
+          <span class="w-path">${esc(g.path)}</span>
+          <span class="w-desc">${esc(formatDesc(r.description)).replace(/\n/g, '<br>')}</span>
+          <span class="w-hours">${r.hours}h</span>
+        </div>`).join('')).join('');
+      const anomRows = anoms.map(a =>
+        `<div class="summary-anom-row"><span>工作时长异表</span>${summaryDeltaChip(a.delta)}</div>`).join('');
+      const legend = summaryDayLabel(date) + (groups.length ? ` · 当日 ${dayData.hours}h` : '') +
+        (chip ? ' ' + chip : '');
+      blocks.push(`<fieldset class="week-day work-day summary-day">
+        <legend>${legend}</legend>${rows}${anomRows}
+      </fieldset>`);
+    }
+    return `<section class="summary-person-block">
+      <div class="summary-detail-head">
+        <span class="summary-who">${esc(p.emp_no)}. ${esc(p.name)}</span>
+        <span class="summary-hours">本周合计 ${p.total}h</span>
+      </div>
+      ${blocks.length ? blocks.join('') : '<div class="hint">本周没有记录</div>'}
+    </section>`;
+  }).join('');
+}
+
+function renderSummaryAnomalies() {
+  const el = $('summaryAnomalies');
+  if (!summaryModel.anomalies.length) { el.innerHTML = ''; return; }
+  const inner = summaryModel.anomalies.map(g => `
+      <div class="summary-anom-date">${summaryDayLabel(g.date)}</div>
+      ${g.items.map(i => `<div class="summary-anom-row">
+        <span>${esc(i.emp_no)}. ${esc(i.name)}</span>${summaryDeltaChip(i.delta)}
+      </div>`).join('')}`).join('');
+  el.innerHTML = `<fieldset class="week-day work-day summary-day summary-anomaly">
+    <legend>工作时长异表</legend>${inner}
+  </fieldset>`;
+}
+
+function summaryDeltaChip(delta) {
+  if (delta === null || delta === undefined) return '';
+  const v = Math.round(Number(delta) * 100) / 100;
+  if (Math.abs(v) < 1e-9) return '';
+  return `<span class="summary-delta ${v > 0 ? 'up' : 'down'}">${v > 0 ? '+' : '-'}${Math.abs(v)}h</span>`;
+}
+
+function summaryDayLabel(dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return `周${WEEKDAY_CN[new Date(y, m - 1, d).getDay()]} ${dateStr.slice(5)}`;
+}
+
+// 周报汇总展示切换：默认文本格式，打开切换键显示结构化视图
+function setSummaryView(structured) {
+  $('summaryCards').hidden = !structured;
+  $('summaryText').hidden = structured;
+}
+$('summaryStructured').onchange = () => setSummaryView($('summaryStructured').checked);
+setSummaryView(false);
 
 $('refreshSummary').onclick = loadSummary;
 
@@ -592,6 +914,98 @@ $('copySummary').onclick = async () => {
   await navigator.clipboard.writeText($('summaryText').textContent);
   alert('已复制');
 };
+
+// 季度汇总：整季度按项目分组（不按日期），用本视图自己的项目分支下拉
+async function loadQuarterSummary() {
+  const branch = $('quarterBranchSelect').value;
+  const quarter = $('quarterSelect').value;
+  const r = await request(`/api/summary/quarter?branch_id=${branch}&quarter=${quarter}&format=text`);
+  $('quarterText').textContent = r.ok ? await r.text() : '生成失败';
+}
+$('generateQuarterBtn').onclick = loadQuarterSummary;
+$('copyQuarterBtn').onclick = async () => {
+  await navigator.clipboard.writeText($('quarterText').textContent);
+  alert('已复制');
+};
+
+// 周报汇总子视图切换：按周汇总 / 季度汇总 二选一显示
+let summarySubTab = 'week';
+function switchSummarySubTab(name) {
+  summarySubTab = name;
+  document.querySelectorAll('#summarySubTabs button').forEach(x =>
+    x.classList.toggle('active', x.dataset.subtab === name));
+  $('subtab-summary-week').style.display = name === 'week' ? '' : 'none';
+  $('subtab-summary-quarter').style.display = name === 'quarter' ? '' : 'none';
+  if (name === 'week') loadSummary(); else loadQuarterSummary();
+}
+document.querySelectorAll('#summarySubTabs button').forEach(b => {
+  b.onclick = () => switchSummarySubTab(b.dataset.subtab);
+});
+
+// 用户管理：查看某员工详细工作（按日期和项目，仅经理/管理员）
+let userWorkEmployee = null;
+
+const WEEKDAY_CN = ['日', '一', '二', '三', '四', '五', '六'];
+
+function userWorkDayLabel(dateStr) {
+  const info = dateInfo(dateStr);
+  if (info) return info.label;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return `周${WEEKDAY_CN[new Date(y, m - 1, d).getDay()]} ${dateStr}`;
+}
+
+// 非工作日（周末或日历放假）工时不算缺口：全部算加班 +xh（同周报汇总）
+function userWorkDelta(dateStr, dayHours) {
+  if (!isWorkdayDate(dateStr)) {
+    return { text: dayHours > 0 ? `【工时+${dayHours}h】` : '', weekend: true };
+  }
+  return { text: hoursDeltaTag(dayHours), weekend: false };
+}
+
+function renderUserWorkDays(records) {
+  if (!records.length) return '<div class="hint">该范围内没有工时记录</div>';
+  const byDate = {};
+  records.forEach(r => (byDate[r.work_date] = byDate[r.work_date] || []).push(r));
+  return Object.keys(byDate).sort().reverse().map(date => {
+    const rows = byDate[date];
+    const dayHours = rows.reduce((s, r) => s + r.hours, 0);
+    const delta = userWorkDelta(date, dayHours);
+    const tag = delta.text
+      ? `<span class="delta-tag"${delta.weekend ? ' style="color:#0f6e56"' : ''}>${delta.text}</span>`
+      : '';
+    const body = rows.map(r => `<div class="work-row">
+        <span class="w-path">${esc(r.project_path)}</span>
+        <span class="w-desc">${esc(formatDesc(r.description)).replace(/\n/g, '<br>')}</span>
+        <span class="w-hours">${r.hours}h</span>
+      </div>`).join('');
+    return `<fieldset class="week-day work-day">
+      <legend>${esc(userWorkDayLabel(date))} · 当日 ${dayHours}h${tag}</legend>
+      ${body}
+    </fieldset>`;
+  }).join('');
+}
+
+async function loadUserWork() {
+  if (!userWorkEmployee) return;
+  const qs = new URLSearchParams({
+    employee_id: userWorkEmployee.id,
+    date_from: $('userWorkFrom').value,
+    date_to: $('userWorkTo').value,
+  });
+  try {
+    const r = await api('/api/employees/records?' + qs.toString());
+    const range = (r.date_from || r.date_to) ? `${r.date_from || '不限'} ~ ${r.date_to || '不限'}` : '不限';
+    $('userWorkMeta').textContent =
+      `时间范围：${range} ｜ 记录 ${r.records.length} 条 ｜ 累计 ${r.total_hours}h`;
+    $('userWorkList').innerHTML = renderUserWorkDays(r.records);
+  } catch (e) {
+    $('userWorkMeta').textContent = '加载失败：' + e.message;
+    $('userWorkList').innerHTML = '';
+  }
+}
+
+$('queryUserWork').onclick = loadUserWork;
+$('closeUserWorkBtn').onclick = () => $('userWorkDialog').close();
 
 async function loadUsers() {
   const emps = await api('/api/employees');
@@ -623,24 +1037,35 @@ async function loadUsers() {
     const noneSel = e.leader_id ? '' : ' selected';
     const inactive = status !== 'active' ? ' is-inactive' : '';
     return `<div class="user-row${inactive}" data-eid="${e.id}" data-status="${status}" data-subs="${e.subordinate_count || 0}">
-      <span class="u-name">${e.emp_no}. ${e.name}${e.subordinate_count ? '（下属 ' + e.subordinate_count + ' 人）' : ''}</span>
-      ${checks}
-      <label class="u-field">状态</label>${statusSel}
-      <label class="u-field">成本系数</label>
+      <span class="u-name" title="${e.emp_no}. ${e.name}">${e.emp_no}. ${e.name}${e.subordinate_count ? '（下属 ' + e.subordinate_count + ' 人）' : ''}</span>
+      <span class="u-roles">${checks}</span>
+      ${statusSel}
       <input type="number" class="uCost" data-eid="${e.id}" min="0" max="1" step="0.05"${disabled}
              value="${Number(e.cost_factor ?? 0.4).toFixed(2)}" title="0~1，缺省：Staff 0.4 / Leader 0.8 / Manager 1">
-      <label class="u-field">Leader</label>
       <select class="uLeader" data-eid="${e.id}"${disabled}>
         <option value=""${noneSel}>（无 Leader）</option>${leaders}
       </select>
       <div class="u-actions">
         <button type="button" onclick="saveUser(${e.id})"${disabled}>保存</button>
+        ${myCanManageUser() ? `<button type="button" class="u-work" data-employee="${e.id}">查看详细工作</button>` : ''}
         ${isAdmin ? `<button type="button" class="u-password" data-employee="${e.id}">修改密码</button>` : ''}
         ${isAdmin && !roles.includes('admin') ? `<button type="button" class="u-delete" data-employee="${e.id}">删除</button>` : ''}
       </div>
-      <span class="u-msg" id="uMsg-${e.id}"></span>
     </div>`;
   }).join('');
+  $('userList').querySelectorAll('.u-work').forEach(button => {
+    const employee = emps.find(e => e.id === Number(button.dataset.employee));
+    button.onclick = () => {
+      $('userWorkFrom').value = '';
+      $('userWorkTo').value = '';
+      $('userWorkTitle').textContent = `${employee.emp_no}. ${employee.name} 的详细工作`;
+      $('userWorkMeta').textContent = '';
+      $('userWorkList').innerHTML = '';
+      userWorkEmployee = employee;
+      $('userWorkDialog').showModal();
+      loadUserWork();
+    };
+  });
   $('userList').querySelectorAll('.u-password').forEach(button => {
     const employee = emps.find(e => e.id === Number(button.dataset.employee));
     button.onclick = () => {
@@ -690,7 +1115,7 @@ $('userPasswordForm').onsubmit = async event => {
     const result = await api('/api/employees/password', { method: 'POST', body: {
       id: Number(form.dataset.employee), new_password: newPassword,
     } });
-    if (result.token) sessionToken = result.token;
+    if (result.token) setSessionToken(result.token);
     $('userPasswordDialog').close();
     msg($('userPasswordStatus'), '密码已修改', true);
   } catch (e) {
@@ -718,13 +1143,9 @@ window.saveUser = async id => {
       bootstrap = await api('/api/bootstrap');
       await loadUsers();
       const cleared = (saved && saved.cleared_subordinates || []).length;
-      const el = $('uMsg-' + id);
-      el.textContent = cleared ? `已保存，已清空 ${cleared} 名下属的 Leader` : '已保存';
-      el.style.color = '#0f6e56';
+      toast(cleared ? `已保存，已清空 ${cleared} 名下属的 Leader` : '已保存');
     } catch (e) {
-      const el = $('uMsg-' + id);
-      el.textContent = e.message;
-      el.style.color = '#a32d2d';
+      toast(e.message, false);
     }
   };
 
@@ -947,5 +1368,100 @@ function renderLineChart(series, period) {
 }
 
 $('runTrend').onclick = runTrend;
+
+// ---- 工作日历 ----
+// bootstrap.work_calendar: [{date, kind}]，kind: holiday=放假(工作日变休) / workday=调休上班(周末变班)
+let calendarDirty = false;
+
+function calendarKindOf(dateStr) {
+  const hit = (bootstrap?.work_calendar || []).find(x => x.date === dateStr);
+  return hit ? hit.kind : '';
+}
+
+// 是否工作日：日历例外优先，否则周一~周五默认上班（与服务端 _calendar_workday 一致）
+function isWorkdayDate(dateStr) {
+  const kind = calendarKindOf(dateStr);
+  if (kind) return kind === 'workday';
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const wd = new Date(y, m - 1, d).getDay();
+  return wd !== 0 && wd !== 6;
+}
+
+async function loadCalendar() {
+  try {
+    bootstrap.work_calendar = await api('/api/work-calendar');
+  } catch (e) { /* 拉取失败沿用 bootstrap 内数据 */ }
+  const thisYear = new Date().getFullYear();
+  const years = new Set([thisYear - 1, thisYear, thisYear + 1]);
+  for (const x of bootstrap.work_calendar || []) years.add(Number(x.date.slice(0, 4)));
+  const sel = $('calendarYear');
+  const cur = sel.value;
+  sel.replaceChildren(...[...years].sort((a, b) => a - b)
+    .map(y => new Option(y + ' 年', String(y))));
+  sel.value = [...years].map(String).includes(cur) ? cur : String(thisYear);
+  renderCalendar();
+}
+
+function renderCalendar() {
+  const canEdit = myCanManageUser();
+  const year = Number($('calendarYear').value) || new Date().getFullYear();
+  const months = [];
+  for (let m = 1; m <= 12; m++) {
+    const first = new Date(year, m - 1, 1);
+    const daysIn = new Date(year, m, 0).getDate();
+    const offset = (first.getDay() + 6) % 7; // 周一为第一列
+    const cells = [];
+    for (let i = 0; i < offset; i++) cells.push('<span class="cal-cell cal-blank"></span>');
+    for (let d = 1; d <= daysIn; d++) {
+      const ds = `${year}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const kind = calendarKindOf(ds);
+      let cls = 'cal-cell' + (isWorkdayDate(ds) ? '' : ' cal-rest');
+      let tag = '';
+      if (kind === 'holiday') { cls += ' cal-holiday'; tag = '<i>休</i>'; }
+      else if (kind === 'workday') { cls += ' cal-makeup'; tag = '<i>班</i>'; }
+      const attr = canEdit ? ` data-date="${ds}"` : '';
+      cells.push(`<span class="${cls}"${attr} title="${ds}"><b>${d}</b>${tag}</span>`);
+    }
+    months.push(`<div class="cal-month">
+      <div class="cal-title">${year} 年 ${m} 月</div>
+      <div class="cal-grid cal-week"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+      <div class="cal-grid">${cells.join('')}</div>
+    </div>`);
+  }
+  $('calendarMonths').innerHTML = months.join('');
+  if (canEdit) {
+    $('calendarMonths').querySelectorAll('.cal-cell[data-date]').forEach(cell => {
+      cell.onclick = () => toggleCalendarDay(cell.dataset.date);
+    });
+  }
+}
+
+async function toggleCalendarDay(dateStr) {
+  const kind = calendarKindOf(dateStr);
+  try {
+    if (kind) {
+      await api('/api/work-calendar/clear', { method: 'POST', body: { date: dateStr } });
+    } else {
+      const [y, m, d] = dateStr.split('-').map(Number);
+      const wd = new Date(y, m - 1, d).getDay();
+      await api('/api/work-calendar/set', {
+        method: 'POST',
+        body: { date: dateStr, kind: (wd === 0 || wd === 6) ? 'workday' : 'holiday' },
+      });
+    }
+    bootstrap.work_calendar = await api('/api/work-calendar');
+    calendarDirty = true; // 下次进入每周填报时按新日历重建默认展开日期
+    renderCalendar();
+  } catch (e) { toast(e.message, false); }
+}
+$('calendarYear').onchange = renderCalendar;
+
+// 顶栏吸顶后高度会变（换行/缩放），同步给 CSS 变量，供吸顶表头和浮层让位
+(function syncHeaderHeight() {
+  const header = document.querySelector('header');
+  const set = () => document.documentElement.style.setProperty('--header-h', header.offsetHeight + 'px');
+  set();
+  addEventListener('resize', set);
+})();
 
 init().catch(e => alert('初始化失败：' + e.message));

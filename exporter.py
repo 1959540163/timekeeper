@@ -9,19 +9,20 @@ TimeKeeper 导出生成器
   \t\ti.小吴：诊断现场中断状态任务重启上位机丢失问题
   \t\tii.何继帆：分析现场网络配置问题，澄清倍福西门子系统连接等
   \tB.上位机/MuyeCPS-V8：双横刀导出G代码处理Z2转刀指令
-  3.老虫
-  \tA.WCS/AGV全控制开发
-  \t\ti.系统选型
-  \t\tii.伺服电机接入
+  4.彭帆（-4h）  MES/MES：排产模块优化
   工作时长异表
-  4.彭帆
-  2026-12-8 -3h
-  2026-12-9 +1h
+  2026-12-7
+  5.张彤 -8h
 
 补充规则（2026-12-08）：
   * 工作描述含换行时，每个非空行成为一条独立内容，汇总中按顺序编号 i. ii. iii. …
     只有一行时不加编号。
   * 某员工当日只有一条内容时，与该员工的编号姓名写在同一行，中间空 2 格。
+  * 选中分支时，姓名后用括号标注当日差额：周一~周五 = 分支内工时 − 8h（正好 8h 不标），
+    周六日工作全部算 +xh（没做不显示）。底部「工作时长异表」只含周一~周五，按日期列出
+    当天不在该分支的人：有提交 → −分支外工时，0h 提交（如 0h 请假）→ −8h，
+    在职且当天无提交 → −8h（Admin 账号不列）。选「全部分支」时不显示姓名旁差额，
+    底部只列当天没有任何提交的在职成员。
 """
 from datetime import date
 
@@ -65,6 +66,16 @@ def fmt_delta(value):
     return f"{sign}{abs(v):g}h"
 
 
+def fmt_name_delta(delta):
+    """姓名旁括号差额：无差额或未选分支时为空。"""
+    if delta is None:
+        return ""
+    v = round(float(delta), 2)
+    if abs(v) < 1e-6:
+        return ""
+    return f"（{fmt_delta(v)}）"
+
+
 def desc_lines(description):
     """把一条工作描述按换行拆成内容行，去掉空行与首尾空白。"""
     if description is None:
@@ -101,7 +112,7 @@ def export_text(summary):
 
         lines.append(fmt_date(day["date"]))
         for emp, groups in active:
-            who = f"{emp['emp_no']}.{emp['name']}"
+            who = f"{emp['emp_no']}.{emp['name']}{fmt_name_delta(emp.get('delta'))}"
             # 当日只有一条内容：和编号姓名同一行，空 2 格，不加 A. 与罗马编号
             if len(groups) == 1 and len(groups[0][1]) == 1:
                 path, items = groups[0]
@@ -121,9 +132,22 @@ def export_text(summary):
     anomalies = summary.get("anomalies", [])
     if anomalies:
         lines.append("工作时长异表")
-        for a in anomalies:
-            lines.append(f"{a['emp_no']}.{a['name']}")
-            for item in a["items"]:
-                lines.append(f"{fmt_date(item['date'])} {fmt_delta(item['delta'])}")
+        for day in anomalies:
+            lines.append(fmt_date(day["date"]))
+            for a in day["items"]:
+                lines.append(f"{a['emp_no']}.{a['name']} {fmt_delta(a['delta'])}")
 
+    return "\n".join(lines)
+
+
+def export_quarter_text(summary):
+    """季度汇总（按项目分组，不按日期）：项目 A./ 员工 编号姓名 / 描述 i.，不显示工时。"""
+    branch = summary.get("branch_name") or "全部"
+    lines = [f"{branch}工作汇总（{summary.get('quarter', '')}）"]
+    for pi, proj in enumerate(summary.get("projects", []), start=1):
+        lines.append(f"{letter(pi)}.{proj['path']}")
+        for emp in proj["employees"]:
+            lines.append(f"\t{emp['emp_no']}.{emp['name']}")
+            for ri, item in enumerate(emp["items"], start=1):
+                lines.append(f"\t\t{roman(ri)}.{item}")
     return "\n".join(lines)

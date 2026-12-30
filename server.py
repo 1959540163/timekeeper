@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import auth
 import db
 import service
-from exporter import export_text
+from exporter import export_text, export_quarter_text
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(BASE_DIR, "web")
@@ -113,14 +113,18 @@ class Handler(BaseHTTPRequestHandler):
             if not viewer:
                 return self.fail(401, "请先登录")
 
+            if path == "/api/me":
+                return self.ok({"employee": viewer})
+
             if path == "/api/bootstrap":
                 monday, sunday = service.last_complete_week()
                 return self.ok({
                     "employees": service.list_employees(conn),
                     "nodes": service.list_nodes(conn),
                     "week": {"week_start": monday.isoformat(), "week_end": sunday.isoformat()},
-                    "allowed_dates": service.allowed_dates(),
+                    "allowed_dates": service.allowed_dates(conn=conn),
                     "roles": list(db.ROLES),
+                    "work_calendar": service.list_calendar(conn),
                 })
 
             if path == "/api/employees":
@@ -129,8 +133,29 @@ class Handler(BaseHTTPRequestHandler):
                 # 用户管理页需要看到离职/休假用户，才能恢复状态；登录/填报仍只用在职列表
                 return self.ok(service.list_employees(conn, active_only=False))
 
+            if path == "/api/employees/project-hours":
+                # 查看某员工详细工作：仅经理/管理员（manage_user）
+                if not service.can(viewer["role"], "manage_user"):
+                    return self.fail(403, "无权限查看用户详细工作")
+                if not q("employee_id"):
+                    return self.fail(400, "缺少 employee_id")
+                return self.ok(service.employee_project_hours(
+                    conn, int(q("employee_id")), q("date_from"), q("date_to")))
+
+            if path == "/api/employees/records":
+                # 按日期+项目查看某员工详细工作：仅经理/管理员（manage_user）
+                if not service.can(viewer["role"], "manage_user"):
+                    return self.fail(403, "无权限查看用户详细工作")
+                if not q("employee_id"):
+                    return self.fail(400, "缺少 employee_id")
+                return self.ok(service.employee_records(
+                    conn, int(q("employee_id")), q("date_from"), q("date_to")))
+
             if path == "/api/nodes":
                 return self.ok(service.list_nodes(conn))
+
+            if path == "/api/work-calendar":
+                return self.ok(service.list_calendar(conn))
 
             if path == "/api/records":
                 eid = viewer["id"]
@@ -169,9 +194,26 @@ class Handler(BaseHTTPRequestHandler):
                     conn,
                     branch_node_id=int(branch) if branch else None,
                     week_start=q("week_start"),
+                    employee_ids=service.summary_visible_ids(conn, viewer),
                 )
                 if q("format") == "text":
                     return self._send(200, export_text(summary), "text/plain; charset=utf-8")
+                return self.ok(summary)
+
+            if path == "/api/summary/quarter":
+                if not service.can(viewer["role"], "view_summary"):
+                    return self.fail(403, "无权限查看周报")
+                branch = q("branch_id")
+                # 季度汇总只统计本人（不按角色放大范围）
+                summary = service.quarter_summary(
+                    conn,
+                    branch_node_id=int(branch) if branch else None,
+                    quarter=q("quarter"),
+                    employee_ids={viewer["id"]},
+                )
+                if q("format") == "text":
+                    return self._send(200, export_quarter_text(summary),
+                                      "text/plain; charset=utf-8")
                 return self.ok(summary)
 
             return self.fail(404, "未知接口: " + path)
@@ -268,6 +310,18 @@ class Handler(BaseHTTPRequestHandler):
                     service.delete_node(conn, int(data["id"]))
                     return self.ok()
                 return self.fail(400, "未知操作")
+
+            if path == "/api/work-calendar/set":
+                if not service.can(viewer["role"], "manage_calendar"):
+                    return self.fail(403, "仅管理员/经理可维护工作日历")
+                service.set_calendar_day(conn, data.get("date"), data.get("kind"))
+                return self.ok(service.list_calendar(conn))
+
+            if path == "/api/work-calendar/clear":
+                if not service.can(viewer["role"], "manage_calendar"):
+                    return self.fail(403, "仅管理员/经理可维护工作日历")
+                service.clear_calendar_day(conn, data.get("date"))
+                return self.ok(service.list_calendar(conn))
 
             if path == "/api/employees/update":
                 employee_id = int(data["id"])

@@ -180,6 +180,11 @@ def init_schema(conn):
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS work_calendar (
+        date TEXT PRIMARY KEY,                        -- YYYY-MM-DD
+        kind TEXT NOT NULL                            -- holiday=放假(工作日变休) / workday=调休上班(周末变班)
+    );
     """)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(employees)")}
     if "deleted_at" not in columns:
