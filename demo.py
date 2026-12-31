@@ -59,17 +59,25 @@ def main():
     nodes = {n["path"]: n["id"] for n in db.all_nodes(conn)}
     emps = {e["name"]: e["id"] for e in service.list_employees(conn)}
 
+    def insert_record(eid, day, nid, path, desc, hours, wtype):
+        snap = db.record_snapshot(conn, eid, nid, day)
+        conn.execute(
+            """INSERT INTO work_records
+               (employee_id, work_date, node_id, project_path, description, hours, work_type,
+                overtime_ok, snap_emp_owner, snap_cost_factor, snap_node_owner, snap_is_muye,
+                snap_hour_price)
+               VALUES (?,?,?,?,?,?,?,1,?,?,?,?,?)""",
+            (eid, day, nid, path, desc, hours, wtype, snap["snap_emp_owner"],
+             snap["snap_cost_factor"], snap["snap_node_owner"], snap["snap_is_muye"],
+             snap["snap_hour_price"]),
+        )
+
     count = 0
     for name, off, path, desc, hours, wtype in DEMO:
         if path not in nodes or name not in emps:
             print(f"跳过：{name} / {path}")
             continue
-        conn.execute(
-            """INSERT INTO work_records
-               (employee_id, work_date, node_id, project_path, description, hours, work_type, overtime_ok)
-               VALUES (?,?,?,?,?,?,?,1)""",
-            (emps[name], d(off), nodes[path], path, desc, hours, wtype),
-        )
+        insert_record(emps[name], d(off), nodes[path], path, desc, hours, wtype)
         count += 1
     # 本周示例：同一描述框内换行，验证汇总逐行编号
     CURRENT = [
@@ -81,12 +89,7 @@ def main():
     for name, off, path, desc, hours in CURRENT:
         if path not in nodes or name not in emps:
             continue
-        conn.execute(
-            """INSERT INTO work_records
-               (employee_id, work_date, node_id, project_path, description, hours, work_type, overtime_ok)
-               VALUES (?,?,?,?,?,?,?,1)""",
-            (emps[name], cd(off), nodes[path], path, desc, hours, "work"),
-        )
+        insert_record(emps[name], cd(off), nodes[path], path, desc, hours, "work")
         count += 1
     conn.commit()
     print(f"已写入 {count} 条演示记录，周窗口 {WEEK} ~ {WEEK + timedelta(days=6)}")

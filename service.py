@@ -9,6 +9,7 @@ TimeKeeper 业务逻辑层
 """
 import json
 import math
+from collections import defaultdict
 from datetime import date, timedelta
 
 import db
@@ -145,6 +146,7 @@ PERMISSIONS = {
     "manage_employee": (ROLE_ADMIN,),
     "view_missing":    (ROLE_LEADER, ROLE_MANAGER, ROLE_ADMIN),  # Staff 无缺失/提醒功能
     "view_reports":    (ROLE_LEADER, ROLE_MANAGER, ROLE_ADMIN),  # 统计报表 Leader/经理/Admin
+    "view_cross_accounting": (ROLE_MANAGER, ROLE_ADMIN),  # 交叉核算表仅经理/管理员
 }
 
 
@@ -182,7 +184,7 @@ def highest_role(role):
 # ---------------- 员工 ----------------
 def list_employees(conn, active_only=True, include_deleted=False):
     sql = ("SELECT e.id, e.emp_no, e.name, e.role, e.leader_id, e.status, e.active, e.wecom_id, "
-           "e.cost_factor, "
+           "e.cost_factor, e.owner, "
            "(SELECT COUNT(*) FROM employees sub WHERE sub.leader_id = e.id) AS subordinate_count, "
            "l.name AS leader_name FROM employees e "
            "LEFT JOIN employees l ON e.leader_id = l.id")
@@ -202,8 +204,9 @@ def get_employee(conn, employee_id):
     return dict(r) if r else None
 
 
-def update_employee(conn, employee_id, roles, leader_id=None, status=None, cost_factor=None):
-    """更新员工角色（多角色）、汇报 Leader、在职状态与成本系数。"""
+def update_employee(conn, employee_id, roles, leader_id=None, status=None, cost_factor=None,
+                    owner=None):
+    """更新员工角色（多角色）、汇报 Leader、在职状态、成本系数与归属。"""
     emp = get_employee(conn, employee_id)
     if not emp or emp["deleted_at"]:
         raise ValueError("员工不存在")
@@ -212,6 +215,14 @@ def update_employee(conn, employee_id, roles, leader_id=None, status=None, cost_
     role_str = ",".join(r for r in (ROLE_ADMIN, ROLE_MANAGER, ROLE_LEADER) if r in role_set)
     if not role_str:
         role_str = ROLE_STAFF
+
+    # 归属：R=黔如 / S=隶首；未传则保持原值
+    if owner in (None, ""):
+        final_owner = (emp.get("owner") or db.OWNER_S).upper()
+    else:
+        final_owner = str(owner).strip().upper()
+        if final_owner not in db.EMPLOYEE_OWNERS:
+            raise ValueError("员工归属只能是 R（黔如）或 S（隶首）")
 
     # 成本系数：显式传入优先；未传时若角色变化且原系数仍是旧角色默认值，则跟随新角色
     current_factor = float(emp.get("cost_factor") or 0)
@@ -258,8 +269,9 @@ def update_employee(conn, employee_id, roles, leader_id=None, status=None, cost_
 
     updated = conn.execute(
         "UPDATE employees SET role = ?, leader_id = ?, status = ?, active = ?, "
-        "cost_factor = ? WHERE id = ? AND deleted_at IS NULL",
-        (role_str, final_leader, final_status, final_active, final_factor, int(employee_id)),
+        "cost_factor = ?, owner = ? WHERE id = ? AND deleted_at IS NULL",
+        (role_str, final_leader, final_status, final_active, final_factor, final_owner,
+         int(employee_id)),
     )
     if not updated.rowcount:
         conn.rollback()
@@ -410,18 +422,45 @@ def add_node(conn, parent_id, name):
     if not name or not name.strip():
         raise ValueError("项目名称不能为空")
     is_leaf = 1  # 新增默认叶子，后续加子节点时自动改
+    owner = db.OWNER_L  # 新建一级分类默认隶首；子节点继承父节点归属
+    if parent_id is not None:
+        parent = conn.execute(
+            "SELECT owner FROM project_nodes WHERE id = ?", (parent_id,)).fetchone()
+        if parent and parent["owner"] in db.PROJECT_OWNERS:
+            owner = parent["owner"]
     max_order = conn.execute(
         "SELECT COALESCE(MAX(sort_order), -1) FROM project_nodes WHERE parent_id IS ?",
         (parent_id,),
     ).fetchone()[0]
     cur = conn.execute(
-        "INSERT INTO project_nodes(parent_id, name, sort_order, is_leaf) VALUES (?,?,?,?)",
-        (parent_id, name.strip(), max_order + 1, is_leaf),
+        "INSERT INTO project_nodes(parent_id, name, sort_order, is_leaf, owner) VALUES (?,?,?,?,?)",
+        (parent_id, name.strip(), max_order + 1, is_leaf, owner),
     )
     if parent_id is not None:
         conn.execute("UPDATE project_nodes SET is_leaf = 0 WHERE id = ?", (parent_id,))
     conn.commit()
     return cur.lastrowid
+
+
+def set_node_owner(conn, node_id, owner):
+    """设置项目归属 Q/L/N；子孙中仍沿用原归属的一并跟随，显式改过的保留。"""
+    owner = str(owner or "").strip().upper()
+    if owner not in db.PROJECT_OWNERS:
+        raise ValueError("项目归属只能是 Q（黔如）/ L（隶首）/ N（非工）")
+    row = conn.execute(
+        "SELECT id, owner FROM project_nodes WHERE id = ?", (int(node_id),)).fetchone()
+    if not row:
+        raise ValueError("项目节点不存在")
+    old = row["owner"]
+    conn.execute("UPDATE project_nodes SET owner = ? WHERE id = ?", (owner, row["id"]))
+    if old and old != owner:
+        ids = descendant_ids(conn, row["id"]) - {row["id"]}
+        if ids:
+            ph = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE project_nodes SET owner = ? WHERE id IN ({ph}) AND owner = ?",
+                [owner] + sorted(ids) + [old])
+    conn.commit()
 
 
 def rename_node(conn, node_id, name):
@@ -549,12 +588,15 @@ def _insert_record(conn, employee_id, work_date, node_id, description, hours,
             "day_total": after,
         }
 
+    snap = db.record_snapshot(conn, employee_id, node_id, work_date)
     conn.execute(
         """INSERT INTO work_records
-           (employee_id, work_date, node_id, project_path, description, hours, work_type, overtime_ok)
-           VALUES (?,?,?,?,?,?,?,?)""",
+           (employee_id, work_date, node_id, project_path, description, hours, work_type, overtime_ok,
+            snap_emp_owner, snap_cost_factor, snap_node_owner, snap_is_muye, snap_hour_price)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (employee_id, work_date, node_id, path, description, hours, work_type,
-         1 if overtime_ok else 0),
+         1 if overtime_ok else 0, snap["snap_emp_owner"], snap["snap_cost_factor"],
+         snap["snap_node_owner"], snap["snap_is_muye"], snap["snap_hour_price"]),
     )
     if after < STANDARD_HOURS and _calendar_workday(d, work_calendar_map(conn)):
         msg = f"已保存。当日累计 {after:g}h，不足 {STANDARD_HOURS:g}h"
@@ -680,18 +722,26 @@ def _sync_records(conn, employee_id, days, records, overtime_ok=False, delete_id
             conn.execute("DELETE FROM work_records WHERE id = ? AND employee_id = ?",
                          (rid, employee_id))
         for rid, day, node_id, description, hours in updates:
+            snap = db.record_snapshot(conn, employee_id, node_id, day)
             conn.execute(
                 """UPDATE work_records SET work_date=?, node_id=?, project_path=?,
-                   description=?, hours=?, overtime_ok=? WHERE id=? AND employee_id=?""",
+                   description=?, hours=?, overtime_ok=?,
+                   snap_emp_owner=?, snap_cost_factor=?, snap_node_owner=?, snap_is_muye=?,
+                   snap_hour_price=? WHERE id=? AND employee_id=?""",
                 (day, node_id, node_path(conn, node_id), description, hours, flag,
-                 rid, employee_id))
+                 snap["snap_emp_owner"], snap["snap_cost_factor"], snap["snap_node_owner"],
+                 snap["snap_is_muye"], snap["snap_hour_price"], rid, employee_id))
         for day, node_id, description, hours in inserts:
+            snap = db.record_snapshot(conn, employee_id, node_id, day)
             conn.execute(
                 """INSERT INTO work_records
                    (employee_id, work_date, node_id, project_path, description, hours,
-                    work_type, overtime_ok) VALUES (?,?,?,?,?,?,?,?)""",
+                    work_type, overtime_ok,
+                    snap_emp_owner, snap_cost_factor, snap_node_owner, snap_is_muye,
+                    snap_hour_price) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (employee_id, day, node_id, node_path(conn, node_id), description,
-                 hours, "work", flag))
+                 hours, "work", flag, snap["snap_emp_owner"], snap["snap_cost_factor"],
+                 snap["snap_node_owner"], snap["snap_is_muye"], snap["snap_hour_price"]))
 
     parts = []
     if updates:
@@ -765,11 +815,16 @@ def update_record(conn, record_id, employee_id, work_date, node_id, description,
             "day_total": after,
         }
 
+    snap = db.record_snapshot(conn, employee_id, node_id, work_date)
     conn.execute(
         """UPDATE work_records
-           SET work_date=?, node_id=?, project_path=?, description=?, hours=?, overtime_ok=?
+           SET work_date=?, node_id=?, project_path=?, description=?, hours=?, overtime_ok=?,
+               snap_emp_owner=?, snap_cost_factor=?, snap_node_owner=?, snap_is_muye=?,
+               snap_hour_price=?
            WHERE id=?""",
-        (work_date, node_id, path, description, hours, 1 if overtime_ok else 0, record_id),
+        (work_date, node_id, path, description, hours, 1 if overtime_ok else 0,
+         snap["snap_emp_owner"], snap["snap_cost_factor"], snap["snap_node_owner"],
+         snap["snap_is_muye"], snap["snap_hour_price"], record_id),
     )
     conn.commit()
 
@@ -856,17 +911,52 @@ def log_reminders(conn, week_start, employee_ids):
 
 
 # ---------------- 汇总数据 ----------------
-def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, employee_ids=None):
+def _normalize_anomaly_mode(value):
+    """异表显示模式：delta=8h差值（默认，−xh 缺口）/ abs=实际工时（当天实际填报的工时，如 2h）。"""
+    s = str(value or "").strip().lower()
+    if s in ("", "delta", "diff", "差值", "8h差值", "8小时差值"):
+        return "delta"
+    if s in ("abs", "absolute", "绝对工时", "实际工时"):
+        return "abs"
+    raise ValueError("异表模式只能是 delta（8h差值）或 abs（实际工时）")
+
+
+def _owner_node_ids(conn, project_owner):
+    """项目归属筛选 → 归属为 Q/L 的节点 id 集合；project_owner 为空返回 None（不筛选）。"""
+    if project_owner in (None, "", "null"):
+        return None, None
+    owner = str(project_owner).strip().upper()
+    if owner not in (db.OWNER_Q, db.OWNER_L):
+        raise ValueError("项目归属只能是 Q（黔如）或 L（隶首）")
+    ids = {nid for nid, info in _node_owner_map(conn).items() if info[0] == owner}
+    return ids, owner
+
+
+def _scoped_display_name(branch_name, branch_selected, project_owner):
+    """汇总标题：未选分支时显示 黔如/隶首；选了分支显示 分支·黔如。"""
+    label = {db.OWNER_Q: "黔如", db.OWNER_L: "隶首"}.get(project_owner)
+    if not label:
+        return branch_name
+    return f"{branch_name}·{label}" if branch_selected else label
+
+
+def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, employee_ids=None,
+                   project_owner=None, anomaly_mode="delta"):
     """
     返回结构化汇总：
-      days: [{date, employees:[{employee_id, emp_no, name, delta, groups:[{path, records:[...]}]}]}]
-            delta 仅选中分支时给出，否则为 None：
-            周一~周五 = 当日分支内工时 − 8h；周六日 = 当日分支内工时（全部算 +xh）
-      anomalies: [{date, items:[{employee_id, emp_no, name, delta}]}]  # 底部异表，只含工作日：
-            选分支：当天不在所选分支的人（有提交→−分支外工时，0h 提交如 0h 请假→−8h；
-            在职且无提交→−8h）；全部分支：当天无任何提交的在职成员→−8h；Admin 账号不列
+      days: [{date, employees:[{employee_id, emp_no, name, delta, hours, groups:[{path, records:[...]}]}]}]
+            delta 仅选中分支（或项目归属筛选）时给出，否则为 None：
+            周一~周五 = 当日范围内工时 − 8h；周六日 = 当日范围内工时（全部算 +xh）
+            hours = 当日范围内的实际工时（异表「实际工时」模式姓名旁括号用）
+      anomalies: [{date, items:[{employee_id, emp_no, name, delta, hours}]}]  # 底部异表，只含工作日：
+            选范围：当天在范围内没有任何记录的人 → 一律 −8h（范围内 0h，不管范围外填了几小时；
+            非在职且当天无提交不列）；全范围：当天无任何提交的在职成员→−8h；Admin 账号不列
+            hours = 当日所选范围内实际工时（异表里的人范围内即 0h，「实际工时」模式直接显示该值）
       employee_ids: None 表示不限（Manager/Admin）；否则只含这些员工的正文与异表
+      project_owner: Q=黔如 / L=隶首，按项目归属筛选（与分支筛选取交集）
+      anomaly_mode: delta=8h差值 / abs=实际工时（仅影响异表数值的展示，delta 原值不变）
     """
+    anomaly_mode = _normalize_anomaly_mode(anomaly_mode)
     scope_ids = None if employee_ids is None else {int(x) for x in employee_ids}
     monday = parse_week_start(week_start, today)
     sunday = monday + timedelta(days=6)
@@ -884,6 +974,11 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, emplo
         node_ids = None
         branch_name = "全部"
 
+    owner_ids, project_owner = _owner_node_ids(conn, project_owner)
+    if owner_ids is not None:
+        node_ids = owner_ids if node_ids is None else (node_ids & owner_ids)
+    has_scope = node_ids is not None
+
     sql = (
         "SELECT r.*, e.emp_no, e.name AS employee_name "
         "FROM work_records r JOIN employees e ON e.id = r.employee_id "
@@ -899,7 +994,9 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, emplo
     if node_ids:
         ph = ",".join("?" for _ in node_ids)
         sql += f" AND r.node_id IN ({ph})"
-        args.extend(node_ids)
+        args.extend(sorted(node_ids))
+    elif has_scope:
+        sql = None  # 筛选范围内没有任何节点 → 无记录
     if scope_ids is not None:
         if not scope_ids:
             sql = None  # 空范围直接没有记录
@@ -952,7 +1049,7 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, emplo
                 display = path[len(prefix):] if prefix and path.startswith(prefix) else path
                 groups.append({"path": display, "records": e["groups"][path]})
             day_hours = sum(rec["hours"] for recs in e["groups"].values() for rec in recs)
-            if node_ids:
+            if has_scope:
                 # 非工作日（周末/放假）工作全部算加班 +xh；工作日与 8h 判差
                 delta = day_hours if not _calendar_workday(d, cal) else day_hours - STANDARD_HOURS
                 delta = round(delta, 2)
@@ -963,13 +1060,13 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, emplo
                 "emp_no": e["emp_no"],
                 "name": e["name"],
                 "delta": delta,
+                "hours": round(day_hours, 2),
                 "groups": groups,
             })
         out_days.append({"date": ds, "employees": employees})
 
     # 底部异表（按日期）：工作日（含调休）才统计，周末/放假不判缺失
-    # 选分支：当天不在该分支的人（有提交但都在分支外 → −当天全部工时；0h 提交如 0h 请假 → −8h；
-    #         在职且当天无任何提交 → −8h）
+    # 选范围（分支/归属）：当天在范围内没有任何记录的人 → 一律 −8h（范围内 0h；范围外填了几小时不影响）
     # 全部分支：只列当天没有任何提交的在职成员（→ −8h），保证没填周报的人也能在汇总里看到
     # Admin 账号不列（管理用户不参与填报考核）
     anomalies = []
@@ -978,8 +1075,12 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, emplo
         "WHERE work_date >= ? AND work_date <= ? GROUP BY employee_id, work_date",
         (date_from, date_to),
     ).fetchall()
-    # rows 已限定在分支内，直接得到「当天在分支里有记录」的员工-日期
+    # rows 已限定在分支/归属范围内，直接得到「当天在范围里有记录」的员工-日期
     branch_pairs = {(r["employee_id"], r["work_date"]) for r in rows}
+    scope_day = {}
+    for r in rows:
+        k = (r["employee_id"], r["work_date"])
+        scope_day[k] = scope_day.get(k, 0.0) + float(r["hours"] or 0)
     total_day = {(r["employee_id"], r["work_date"]): (r["h"] or 0) for r in submitted}
     active_ids = {e["id"] for e in list_employees(conn)}
     # 历史汇总不受在职状态影响：离职/休假员工的历史提交照常列入
@@ -998,18 +1099,13 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, emplo
         items = []
         for emp in pool:
             eid = emp["id"]
-            if node_ids:
+            if has_scope:
                 if (eid, ds) in branch_pairs:
                     continue  # 当天在分支内，已在正文中显示
-                if (eid, ds) in total_day:
-                    # 当天有提交但都不在分支内 → −分支外工时；0h 提交（如 0h 请假）按整天不在分支计
-                    delta = round(-total_day[(eid, ds)], 2)
-                    if abs(delta) <= 1e-6:
-                        delta = -STANDARD_HOURS
-                elif eid in active_ids:
-                    delta = -STANDARD_HOURS
-                else:
+                # 当天不在所选范围内 → 范围内工时为 0，一律按整天缺口 -8h（不管范围外填了几小时）
+                if eid not in active_ids and (eid, ds) not in total_day:
                     continue  # 非在职且当天无提交，不提示缺失
+                delta = -STANDARD_HOURS
             else:
                 # 全部分支：当天有提交就不列；在职且当天无任何提交 → −8h
                 if (eid, ds) in total_day or eid not in active_ids:
@@ -1020,12 +1116,16 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, emplo
                 "emp_no": emp["emp_no"],
                 "name": emp["name"],
                 "delta": delta,
+                # 当日所选范围内实际工时（异表里的人范围内都是 0h；「实际工时」模式直接显示该值）
+                "hours": round(scope_day.get((eid, ds), 0.0), 2),
             })
         if items:
             anomalies.append({"date": ds, "items": items})
 
     return {
-        "branch_name": branch_name,
+        "branch_name": _scoped_display_name(branch_name, bool(branch_node_id), project_owner),
+        "project_owner": project_owner,
+        "anomaly_mode": anomaly_mode,
         "week_start": monday.isoformat(),
         "week_end": sunday.isoformat(),
         "days": out_days,
@@ -1034,6 +1134,21 @@ def weekly_summary(conn, branch_node_id=None, week_start=None, today=None, emplo
 
 
 # ---------------- 统计报表 ----------------
+def parse_month_range(value):
+    """'YYYY-MM' → (当月 1 号, 月末) ISO 字符串；格式不对抛 ValueError。"""
+    s = str(value or "").strip()
+    try:
+        y_s, m_s = s.split("-")
+        year, month = int(y_s), int(m_s)
+        start = date(year, month, 1)
+    except (TypeError, ValueError):
+        raise ValueError("月份格式应为 YYYY-MM，如 2027-01")
+    if not 2000 <= year <= 2100:
+        raise ValueError("月份超出范围: %s" % value)
+    nxt = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    return start.isoformat(), (nxt - timedelta(days=1)).isoformat()
+
+
 def _optional_date(value, label):
     if value in (None, "", "null"):
         return None
@@ -1082,7 +1197,7 @@ def project_hours_tree(conn, branch_node_id=None, date_from=None, date_to=None,
     direct = {i: 0.0 for i in ids}
     if ids:
         ph = ",".join("?" for _ in ids)
-        expr = ("COALESCE(SUM(r.hours * COALESCE(e.cost_factor, 1)), 0)"
+        expr = ("COALESCE(SUM(r.hours * COALESCE(r.snap_cost_factor, e.cost_factor, 1)), 0)"
                 if use_cost else "COALESCE(SUM(r.hours), 0)")
         # admin 账号不参与统计
         admins = admin_employee_ids(conn)
@@ -1145,7 +1260,8 @@ def period_series(conn, node_id, period="day", date_from=None, date_to=None,
     ids = list(descendant_ids(conn, nid)) if include_desc else [nid]
     where, where_args, df, dt = _date_clause(date_from, date_to)
     ph = ",".join("?" for _ in ids)
-    expr = "r.hours * COALESCE(e.cost_factor, 1)" if use_cost else "r.hours"
+    expr = ("r.hours * COALESCE(r.snap_cost_factor, e.cost_factor, 1)"
+            if use_cost else "r.hours")
     # admin 账号不参与统计
     admins = admin_employee_ids(conn)
     admin_clause, admin_args = "", []
@@ -1256,11 +1372,13 @@ def _split_desc_lines(description):
     return [line.strip() for line in text.split("\n") if line.strip()]
 
 
-def quarter_summary(conn, branch_node_id=None, quarter=None, employee_ids=None):
+def quarter_summary(conn, branch_node_id=None, quarter=None, employee_ids=None,
+                    project_owner=None):
     """整季度汇总，按项目分组（不按日期）：项目 → 员工 → 描述行。
 
     projects: [{path, employees: [{employee_id, emp_no, name, items: [行]}]}]
     employee_ids: None 表示不限（Manager/Admin）；否则只含这些员工。
+    project_owner: Q=黔如 / L=隶首，按项目归属筛选（与分支筛选取交集）。
     """
     start, end, label = parse_quarter(quarter)
     date_from, date_to = start.isoformat(), end.isoformat()
@@ -1276,17 +1394,25 @@ def quarter_summary(conn, branch_node_id=None, quarter=None, employee_ids=None):
         node_ids = None
         branch_name = "全部"
 
+    owner_ids, project_owner = _owner_node_ids(conn, project_owner)
+    if owner_ids is not None:
+        node_ids = owner_ids if node_ids is None else (node_ids & owner_ids)
+    display_name = _scoped_display_name(branch_name, bool(branch_node_id), project_owner)
+
     sql = ("SELECT r.employee_id, r.project_path, r.description, e.emp_no, e.name AS employee_name "
            "FROM work_records r JOIN employees e ON e.id = r.employee_id "
            "WHERE r.work_date >= ? AND r.work_date <= ?")
     args = [date_from, date_to]
-    if node_ids:
+    if node_ids is not None:
+        if not node_ids:
+            return {"branch_name": display_name, "quarter": label,
+                    "date_from": date_from, "date_to": date_to, "projects": []}
         ph = ",".join("?" for _ in node_ids)
         sql += f" AND r.node_id IN ({ph})"
-        args.extend(node_ids)
+        args.extend(sorted(node_ids))
     if scope_ids is not None:
         if not scope_ids:
-            return {"branch_name": branch_name, "quarter": label,
+            return {"branch_name": display_name, "quarter": label,
                     "date_from": date_from, "date_to": date_to, "projects": []}
         ph = ",".join("?" for _ in scope_ids)
         sql += f" AND r.employee_id IN ({ph})"
@@ -1315,5 +1441,212 @@ def quarter_summary(conn, branch_node_id=None, quarter=None, employee_ids=None):
                      for eid in sorted(by_project[path], key=lambda k: by_project[path][k]["emp_no"])]
         projects.append({"path": display, "employees": employees})
 
-    return {"branch_name": branch_name, "quarter": label,
+    return {"branch_name": display_name, "quarter": label,
             "date_from": date_from, "date_to": date_to, "projects": projects}
+
+
+# ---------------- 交叉核算（黔如 Q / 隶首 L 互相应付） ----------------
+# 累积起点：2026 年末累积为 0，从 2027-01-01 起累计
+CROSS_BASE_DATE = date(2027, 1, 1)
+# 系数 1 的默认结算标准：8h/天 × 22 天 = 5 万元/月（实际按 cross_price_rules 生效日取值）
+COEF_MONTH_SALARY = db.DEFAULT_MONTHLY_SALARY
+COEF_MONTH_HOURS = db.DEFAULT_MONTHLY_HOURS
+HOUR_PRICE = COEF_MONTH_SALARY / COEF_MONTH_HOURS
+MUYE_ROOT_NAME = "牧野"
+
+
+def _node_owner_map(conn):
+    """节点 id -> (归属 Q/L/N, 是否牧野项目, 根节点名；已逻辑删除为 None)。"""
+    rows = conn.execute("SELECT id, parent_id, name, owner FROM project_nodes").fetchall()
+    by_id = {r["id"]: r for r in rows}
+    out = {}
+    for r in rows:
+        cur, root = r, None
+        for _ in range(64):
+            if cur["parent_id"] is None:
+                root = cur["name"]
+                break
+            cur = by_id.get(cur["parent_id"])
+            if cur is None:
+                break
+        owner = (r["owner"] or "").upper()
+        if owner not in db.PROJECT_OWNERS:
+            owner = db.default_project_owner(node_path(conn, r["id"]))
+        out[r["id"]] = (owner, root == MUYE_ROOT_NAME, root)
+    return out
+
+
+def _classify_record(node_map, node_id, path):
+    """返回 (项目归属, 是否牧野项目)；已逻辑删除的节点退回 project_path 快照判断。"""
+    info = node_map.get(node_id)
+    owner = info[0] if info else db.default_project_owner(path)
+    is_muye = info[1] if (info and info[2] is not None) else \
+        str(path or "").split("/")[0] == MUYE_ROOT_NAME
+    return owner, is_muye
+
+
+def _cross_sums(conn, date_from, date_to, node_map=None):
+    """区间内按 (类别, 项目归属, 员工归属) 汇总 [原始工时, 折算工时, 金额]，
+    并同步汇总明细 details[cat][po][eo] = {(员工号,姓名,项目,费率): [工时, 折算, 金额]}。
+    类别 muye=牧野项目 / other=非牧野项目 / all=两者合计；非工项目与 admin 不参与。
+    优先用记录写入时冻结的 snap_* 快照（历史不随归属/费率/单价修改而变）；
+    无快照的老记录按当前口径兜底。金额 = 折算工时 × 记录当时的结算单价。"""
+    admins = admin_employee_ids(conn)
+    buckets = {}
+    details = defaultdict(lambda: defaultdict(lambda: defaultdict(dict)))
+    rows = conn.execute(
+        "SELECT r.employee_id, r.node_id, r.project_path, r.hours, r.work_date, "
+        "  r.snap_emp_owner, r.snap_cost_factor, r.snap_node_owner, r.snap_is_muye, "
+        "  r.snap_hour_price, e.emp_no, e.name AS employee_name, e.owner, e.cost_factor "
+        "FROM work_records r JOIN employees e ON e.id = r.employee_id "
+        "WHERE r.work_date >= ? AND r.work_date <= ?",
+        (date_from, date_to),
+    ).fetchall()
+    for r in rows:
+        if r["employee_id"] in admins:
+            continue
+        if r["snap_node_owner"]:
+            project_owner = r["snap_node_owner"]
+            is_muye = bool(r["snap_is_muye"])
+            emp_owner = (r["snap_emp_owner"] or db.OWNER_S).upper()
+            factor = float(r["snap_cost_factor"] or 0)
+            price = r["snap_hour_price"]
+            if price is None:
+                price = db.hour_price_for(conn, r["work_date"])
+        else:
+            if node_map is None:
+                node_map = _node_owner_map(conn)
+            project_owner, is_muye = _classify_record(node_map, r["node_id"], r["project_path"])
+            emp_owner = (r["owner"] or db.OWNER_S).upper()
+            factor = float(r["cost_factor"] or 0)
+            price = db.hour_price_for(conn, r["work_date"])
+        if project_owner == db.OWNER_N:
+            continue  # 非工项目不计入
+        if emp_owner not in db.EMPLOYEE_OWNERS:
+            emp_owner = db.OWNER_S
+        hours = float(r["hours"] or 0)
+        cost = hours * factor
+        amount = cost * float(price or 0)
+        cat = "muye" if is_muye else "other"
+        for key in (cat, "all"):
+            b = buckets.setdefault((key, project_owner, emp_owner), [0.0, 0.0, 0.0])
+            b[0] += hours
+            b[1] += cost
+            b[2] += amount
+            d = details[key][project_owner][emp_owner]
+            dk = (r["emp_no"], r["employee_name"], r["project_path"], round(factor, 4))
+            e = d.setdefault(dk, [0.0, 0.0, 0.0])
+            e[0] += hours
+            e[1] += cost
+            e[2] += amount
+    return buckets, details
+
+
+def _cross_cell(hours, cost_hours, amount):
+    return {"hours": round(hours, 2), "cost_hours": round(cost_hours, 2),
+            "amount": round(amount, 2)}
+
+
+def _cross_table(buckets, cat):
+    """按 项目归属 Q/L × 员工归属 R/S 组装表格；cat ∈ muye / other / all。"""
+    table = {}
+    for p in (db.OWNER_Q, db.OWNER_L):
+        row = {}
+        total = [0.0, 0.0, 0.0]
+        for e in db.EMPLOYEE_OWNERS:
+            b = buckets.get((cat, p, e), [0.0, 0.0, 0.0])
+            row[e] = _cross_cell(*b)
+            for i in range(3):
+                total[i] += b[i]
+        row["total"] = _cross_cell(*total)
+        table[p] = row
+    return table
+
+
+def _payable_from(buckets):
+    """隶首应付黔如 = allSum(L,R) − allSum(Q,S)，返回 (折算工时, 金额)，不取整。"""
+    cost = amount = 0.0
+    for cat in ("muye", "other"):
+        plus = buckets.get((cat, db.OWNER_L, db.OWNER_R), [0.0, 0.0, 0.0])
+        minus = buckets.get((cat, db.OWNER_Q, db.OWNER_S), [0.0, 0.0, 0.0])
+        cost += plus[1] - minus[1]
+        amount += plus[2] - minus[2]
+    return cost, amount
+
+
+def _detail_list(entries):
+    out = []
+    for (emp_no, name, path, factor), (h, c, a) in entries.items():
+        out.append({"emp_no": emp_no, "name": name, "project_path": path,
+                    "hours": round(h, 2), "cost_factor": round(factor, 2),
+                    "cost_hours": round(c, 2), "amount": round(a, 2)})
+    out.sort(key=lambda x: (x["emp_no"], x["project_path"], x["cost_factor"]))
+    return out
+
+
+def _details_out(details, cat):
+    """明细转 JSON 结构：{项目归属: {员工归属|total: [条目...]}}。"""
+    out = {}
+    for po in (db.OWNER_Q, db.OWNER_L):
+        row = {}
+        merged = {}
+        for eo in db.EMPLOYEE_OWNERS:
+            src = details.get(cat, {}).get(po, {}).get(eo, {})
+            row[eo] = _detail_list(src)
+            for k, v in src.items():
+                m = merged.setdefault(k, [0.0, 0.0, 0.0])
+                for i in range(3):
+                    m[i] += v[i]
+        row["total"] = _detail_list(merged)
+        out[po] = row
+    return out
+
+
+def cross_accounting(conn, date_from, date_to):
+    """交叉核算：周期内 黔如(Q)/隶首(L) 项目 × 黔如(R)/隶首(S) 员工 的工费，及隶首应付黔如。
+
+    口径：
+      - 工费 = 工时 × 员工费率（折算工时）；金额 = 折算工时 × 结算单价（cross_price_rules，
+        系数 1 默认 8h/天×22天=5万/月 → 50000/176）
+      - 归属/费率/单价在记录写入时快照到 work_records.snap_*，之后改设置不影响历史
+      - 牧野项目 = 牧野根子树；其他项目 = 其余项目；非工项目与 admin 账号不计入
+      - 本期应付 = allSum(L,R) − allSum(Q,S)（黔如员工在隶首项目 − 隶首员工在黔如项目）
+      - 累积应付 = 上期累积 + 本期；上期 = 2027-01-01 至本期开始前一天，2026 年末为 0
+    """
+    df = _optional_date(date_from, "开始")
+    dt = _optional_date(date_to, "结束")
+    if not df or not dt:
+        raise ValueError("请选择统计周期（开始和结束日期）")
+    if df > dt:
+        raise ValueError("开始日期不能晚于结束日期")
+    node_map = _node_owner_map(conn)
+    buckets, details = _cross_sums(conn, df, dt, node_map)
+    pay_cost, pay_amount = _payable_from(buckets)
+
+    prev_cost = prev_amount = 0.0
+    prev_end = date.fromisoformat(df) - timedelta(days=1)
+    if prev_end >= CROSS_BASE_DATE:
+        prev_buckets, _ = _cross_sums(
+            conn, CROSS_BASE_DATE.isoformat(), prev_end.isoformat(), node_map)
+        prev_cost, prev_amount = _payable_from(prev_buckets)
+
+    salary, month_hours = db.price_rule_for(conn, dt)
+    hour_price = salary / month_hours if month_hours else 0.0
+
+    def pay_cell(cost_hours, amount):
+        return {"cost_hours": round(cost_hours, 2), "amount": round(amount, 2)}
+
+    return {
+        "date_from": df, "date_to": dt,
+        "base_date": CROSS_BASE_DATE.isoformat(),
+        "hour_price": round(hour_price, 2),
+        "monthly_salary": salary,
+        "monthly_hours": month_hours,
+        "muye": _cross_table(buckets, "muye"),
+        "other": _cross_table(buckets, "other"),
+        "all": _cross_table(buckets, "all"),
+        "details": {cat: _details_out(details, cat) for cat in ("muye", "other", "all")},
+        "payable": pay_cell(pay_cost, pay_amount),
+        "prev_cumulative": pay_cell(prev_cost, prev_amount),
+        "cumulative": pay_cell(prev_cost + pay_cost, prev_amount + pay_amount),
+    }

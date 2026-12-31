@@ -10,19 +10,19 @@ TimeKeeper 导出生成器
   \t\tii.何继帆：分析现场网络配置问题，澄清倍福西门子系统连接等
   \tB.上位机/MuyeCPS-V8：双横刀导出G代码处理Z2转刀指令
   4.彭帆（-4h）  MES/MES：排产模块优化
-  工作时长异表
+  未参与项目工作人员列表
   2026-12-7
-  5.张彤 -8h
+  5.张彤
 
 补充规则（2026-12-08）：
   * 工作描述含换行时，每个非空行成为一条独立内容，汇总中按顺序编号 i. ii. iii. …
     只有一行时不加编号。
   * 某员工当日只有一条内容时，与该员工的编号姓名写在同一行，中间空 2 格。
   * 选中分支时，姓名后用括号标注当日差额：周一~周五 = 分支内工时 − 8h（正好 8h 不标），
-    周六日工作全部算 +xh（没做不显示）。底部「工作时长异表」只含周一~周五，按日期列出
-    当天不在该分支的人：有提交 → −分支外工时，0h 提交（如 0h 请假）→ −8h，
-    在职且当天无提交 → −8h（Admin 账号不列）。选「全部分支」时不显示姓名旁差额，
-    底部只列当天没有任何提交的在职成员。
+    周六日工作全部算 +xh（没做不显示）；anomaly_mode=abs 时括号改为当日范围内实际工时。
+    底部「未参与项目工作人员列表」只含周一~周五，按日期只列姓名（不显示工时）：
+    当天在所选范围内无任何记录的人（非在职且当天无提交不列，Admin 账号不列）。
+    选「全部分支」时不显示姓名旁差额，底部只列当天没有任何提交的在职成员。
 """
 from datetime import date
 
@@ -66,6 +66,14 @@ def fmt_delta(value):
     return f"{sign}{abs(v):g}h"
 
 
+def fmt_hours(value):
+    """实际工时显示：2h / 2.5h / 0h（不带正负号）。"""
+    v = round(float(value), 2)
+    if abs(v - int(v)) < 1e-6:
+        return f"{int(v)}h"
+    return f"{v:g}h"
+
+
 def fmt_name_delta(delta):
     """姓名旁括号差额：无差额或未选分支时为空。"""
     if delta is None:
@@ -74,6 +82,17 @@ def fmt_name_delta(delta):
     if abs(v) < 1e-6:
         return ""
     return f"（{fmt_delta(v)}）"
+
+
+def fmt_name_hours(emp):
+    """实际工时模式的姓名旁括号：显示当日范围内实际工时，如（4h）。
+    正好 8h（delta=0）或未选范围（delta 为 None）不标，与差值模式同一显示规则。"""
+    delta = emp.get("delta")
+    if delta is None:
+        return ""
+    if abs(round(float(delta), 2)) < 1e-6:
+        return ""
+    return f"（{fmt_hours(emp.get('hours', 0))}）"
 
 
 def desc_lines(description):
@@ -99,6 +118,7 @@ def flatten_groups(groups):
 def export_text(summary):
     """把 weekly_summary() 的结构化数据渲染为需求格式的文本。"""
     branch = summary.get("branch_name") or "全部"
+    absolute = summary.get("anomaly_mode") == "abs"
     lines = [f"{branch}工作汇总"]
 
     for day in summary.get("days", []):
@@ -112,7 +132,10 @@ def export_text(summary):
 
         lines.append(fmt_date(day["date"]))
         for emp, groups in active:
-            who = f"{emp['emp_no']}.{emp['name']}{fmt_name_delta(emp.get('delta'))}"
+            if absolute:
+                who = f"{emp['emp_no']}.{emp['name']}{fmt_name_hours(emp)}"
+            else:
+                who = f"{emp['emp_no']}.{emp['name']}{fmt_name_delta(emp.get('delta'))}"
             # 当日只有一条内容：和编号姓名同一行，空 2 格，不加 A. 与罗马编号
             if len(groups) == 1 and len(groups[0][1]) == 1:
                 path, items = groups[0]
@@ -131,11 +154,12 @@ def export_text(summary):
 
     anomalies = summary.get("anomalies", [])
     if anomalies:
-        lines.append("工作时长异表")
+        # 未参与项目工作人员列表：每天一行，按序号排序、逗号分隔，只列姓名（参与情况在上方正文）
+        lines.append("未参与项目工作人员列表")
         for day in anomalies:
             lines.append(fmt_date(day["date"]))
-            for a in day["items"]:
-                lines.append(f"{a['emp_no']}.{a['name']} {fmt_delta(a['delta'])}")
+            items = sorted(day["items"], key=lambda a: a["emp_no"])
+            lines.append("，".join(f"{a['emp_no']}.{a['name']}" for a in items))
 
     return "\n".join(lines)
 

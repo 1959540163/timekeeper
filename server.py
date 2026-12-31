@@ -186,6 +186,14 @@ class Handler(BaseHTTPRequestHandler):
                     q("include_desc", "1") not in ("0", "false", "False"),
                     use_cost))
 
+            if path == "/api/reports/cross-accounting":
+                if not service.can(viewer["role"], "view_cross_accounting"):
+                    return self.fail(403, "无权限查看交叉核算表")
+                if q("month"):
+                    df, dt = service.parse_month_range(q("month"))
+                    return self.ok(service.cross_accounting(conn, df, dt))
+                return self.ok(service.cross_accounting(conn, q("date_from"), q("date_to")))
+
             if path == "/api/summary":
                 if not service.can(viewer["role"], "view_summary"):
                     return self.fail(403, "无权限查看周报")
@@ -195,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
                     branch_node_id=int(branch) if branch else None,
                     week_start=q("week_start"),
                     employee_ids=service.summary_visible_ids(conn, viewer),
+                    project_owner=q("project_owner"),
+                    anomaly_mode=q("anomaly_mode", "delta"),
                 )
                 if q("format") == "text":
                     return self._send(200, export_text(summary), "text/plain; charset=utf-8")
@@ -210,6 +220,7 @@ class Handler(BaseHTTPRequestHandler):
                     branch_node_id=int(branch) if branch else None,
                     quarter=q("quarter"),
                     employee_ids={viewer["id"]},
+                    project_owner=q("project_owner"),
                 )
                 if q("format") == "text":
                     return self._send(200, export_quarter_text(summary),
@@ -217,6 +228,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ok(summary)
 
             return self.fail(404, "未知接口: " + path)
+        except ValueError as e:
+            return self.fail(400, e)
         except Exception as e:
             return self.fail(500, e)
 
@@ -306,6 +319,9 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "move":
                     service.move_node(conn, int(data["id"]), data.get("parent_id"))
                     return self.ok()
+                if action == "set_owner":
+                    service.set_node_owner(conn, int(data["id"]), data.get("owner"))
+                    return self.ok()
                 if action == "delete":
                     service.delete_node(conn, int(data["id"]))
                     return self.ok()
@@ -329,7 +345,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(403, "无权限管理用户")
                 emp = service.update_employee(conn, employee_id,
                                               data.get("roles"), data.get("leader_id"),
-                                              data.get("status"), data.get("cost_factor"))
+                                              data.get("status"), data.get("cost_factor"),
+                                              data.get("owner"))
                 return self.ok(emp)
 
             if path == "/api/employees/password":
@@ -402,8 +419,11 @@ def main():
     db.migrate_v3(conn)
     db.migrate_v4(conn)
     db.migrate_v5(conn)
+    db.migrate_v6(conn)
     db.ensure_nodes(conn)
     db.dedupe_nodes(conn)
+    db.seed_node_owners(conn)
+    db.migrate_v7(conn)
     auth.init_passwords(conn)
     conn.close()
 

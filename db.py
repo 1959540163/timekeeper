@@ -35,6 +35,39 @@ def default_cost_factor(roles):
               for r in str(roles or "").split(",") if r.strip()]
     return max(values) if values else COST_FACTOR_BY_ROLE[ROLE_STAFF]
 
+# ---------------- 归属 ----------------
+# 项目归属：Q=黔如 / L=隶首 / N=非工（请假、会议、团建等）
+OWNER_Q, OWNER_L, OWNER_N = "Q", "L", "N"
+PROJECT_OWNERS = (OWNER_Q, OWNER_L, OWNER_N)
+# 员工归属：R=黔如 / S=隶首
+OWNER_R, OWNER_S = "R", "S"
+EMPLOYEE_OWNERS = (OWNER_R, OWNER_S)
+QIANRU_EMPLOYEE_NAMES = {"张彤", "彭帆", "吴乐宝", "张泽兵", "王宇灵", "杨国浩", "娄炳麟", "唐文承"}
+
+
+def default_employee_owner(name):
+    return OWNER_R if name in QIANRU_EMPLOYEE_NAMES else OWNER_S
+
+
+def default_project_owner(path):
+    """项目归属缺省规则：杂项→非工；牧野下 PInt 组与 AGV→隶首，其余牧野→黔如；非牧野→隶首。"""
+    parts = [p for p in str(path or "").split("/") if p]
+    if not parts:
+        return OWNER_L
+    if parts[0] == "杂项":
+        return OWNER_N
+    if parts[0] == "牧野":
+        if len(parts) > 1 and parts[1] == "PInt":
+            return OWNER_L
+        if "AGV" in parts[-1].upper():
+            return OWNER_L
+        return OWNER_Q
+    return OWNER_L
+
+# 系数 1 的结算标准（默认 5 万元/月、22 天×8h=176h）；按生效日存 cross_price_rules 表
+DEFAULT_MONTHLY_SALARY = 50000.0
+DEFAULT_MONTHLY_HOURS = 22 * 8
+
 # ---------------- 项目树种子数据 ----------------
 # 结构: (名称, 子节点列表)
 PROJECT_TREE = [
@@ -134,6 +167,7 @@ def init_schema(conn):
         active      INTEGER NOT NULL DEFAULT 1,       -- 1=在职；与 status 同步，兼容旧代码
         deleted_at  TEXT,
         cost_factor REAL NOT NULL DEFAULT 0.4,        -- 成本系数 0~1；报表可选用折算工时
+        owner       TEXT NOT NULL DEFAULT 'S',        -- 归属：R=黔如 / S=隶首（交叉核算用）
         created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
     );
 
@@ -148,6 +182,7 @@ def init_schema(conn):
         name        TEXT NOT NULL,
         sort_order  INTEGER NOT NULL DEFAULT 0,
         is_leaf     INTEGER NOT NULL DEFAULT 1,
+        owner       TEXT,                             -- 归属：Q=黔如 / L=隶首 / N=非工
         created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
     );
 
@@ -161,6 +196,11 @@ def init_schema(conn):
         hours        REAL NOT NULL,
         work_type    TEXT NOT NULL DEFAULT 'work',    -- work / leave
         overtime_ok  INTEGER NOT NULL DEFAULT 0,      -- >8h 已确认
+        snap_emp_owner   TEXT,                        -- 写入时快照：员工归属 R/S
+        snap_cost_factor REAL,                        -- 写入时快照：员工费率
+        snap_node_owner  TEXT,                        -- 写入时快照：项目归属 Q/L/N
+        snap_is_muye     INTEGER,                     -- 写入时快照：是否牧野项目 0/1
+        snap_hour_price  REAL,                        -- 写入时快照：系数1结算单价（元/折算工时）
         created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
         updated_at   TEXT NOT NULL DEFAULT (datetime('now','localtime'))
     );
@@ -185,7 +225,17 @@ def init_schema(conn):
         date TEXT PRIMARY KEY,                        -- YYYY-MM-DD
         kind TEXT NOT NULL                            -- holiday=放假(工作日变休) / workday=调休上班(周末变班)
     );
+
+    CREATE TABLE IF NOT EXISTS cross_price_rules (
+        effective_from TEXT PRIMARY KEY,              -- YYYY-MM-DD 生效日（含）
+        monthly_salary REAL NOT NULL,                 -- 系数 1 的月薪（元）
+        monthly_hours  REAL NOT NULL,                 -- 月折算工时（22 天×8h=176）
+        created_at     TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
     """)
+    conn.execute(
+        "INSERT OR IGNORE INTO cross_price_rules(effective_from, monthly_salary, monthly_hours) "
+        "VALUES ('2000-01-01', ?, ?)", (DEFAULT_MONTHLY_SALARY, DEFAULT_MONTHLY_HOURS))
     columns = {row[1] for row in conn.execute("PRAGMA table_info(employees)")}
     if "deleted_at" not in columns:
         conn.execute("ALTER TABLE employees ADD COLUMN deleted_at TEXT")
@@ -210,8 +260,8 @@ def seed(conn, force=False):
     id_by_no = {}
     for emp_no, name, role, leader_no in EMPLOYEE_SEED:
         cur = conn.execute(
-            "INSERT INTO employees(emp_no, name, role, cost_factor) VALUES (?,?,?,?)",
-            (emp_no, name, role, default_cost_factor(role)),
+            "INSERT INTO employees(emp_no, name, role, cost_factor, owner) VALUES (?,?,?,?,?)",
+            (emp_no, name, role, default_cost_factor(role), default_employee_owner(name)),
         )
         id_by_no[emp_no] = cur.lastrowid
     for emp_no, name, role, leader_no in EMPLOYEE_SEED:
@@ -230,9 +280,24 @@ def seed(conn, force=False):
             insert_nodes(children, cur.lastrowid)
 
     insert_nodes(PROJECT_TREE)
+    seed_node_owners(conn)
     conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('seeded','1')")
     conn.commit()
     return True
+
+
+def seed_node_owners(conn):
+    """把 owner 为空的项目节点按默认规则补齐（幂等，不覆盖已设置的归属）。返回补齐数量。"""
+    filled = 0
+    rows = conn.execute(
+        "SELECT id FROM project_nodes WHERE owner IS NULL OR owner = ''").fetchall()
+    for r in rows:
+        conn.execute("UPDATE project_nodes SET owner = ? WHERE id = ?",
+                     (default_project_owner(node_path(conn, r["id"])), r["id"]))
+        filled += 1
+    if filled:
+        conn.commit()
+    return filled
 
 
 def ensure_nodes(conn, tree=None, parent_id=None):
@@ -465,6 +530,147 @@ def migrate_v5(conn):
     return changed
 
 
+def migrate_v6(conn):
+    """
+    老库升级：
+      - employees 增加 owner 列（R=黔如 / S=隶首），按黔如名单回填
+      - project_nodes 增加 owner 列（Q=黔如 / L=隶首 / N=非工），按默认规则补齐
+    幂等，可重复执行。返回是否做了改动。
+    """
+    changed = False
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(employees)").fetchall()}
+    if "owner" not in cols:
+        conn.execute("ALTER TABLE employees ADD COLUMN owner TEXT NOT NULL DEFAULT 'S'")
+        for r in conn.execute("SELECT id, name FROM employees").fetchall():
+            if r["name"] in QIANRU_EMPLOYEE_NAMES:
+                conn.execute("UPDATE employees SET owner = 'R' WHERE id = ?", (r["id"],))
+        changed = True
+    node_cols = {r["name"] for r in conn.execute("PRAGMA table_info(project_nodes)").fetchall()}
+    if "owner" not in node_cols:
+        conn.execute("ALTER TABLE project_nodes ADD COLUMN owner TEXT")
+        changed = True
+    if changed:
+        conn.commit()
+    if seed_node_owners(conn):
+        changed = True
+    return changed
+
+
+# ---------------- 交叉核算：历史快照与结算单价 ----------------
+def price_rule_for(conn, day):
+    """work_date 适用的系数 1 结算标准 (monthly_salary, monthly_hours)：
+    取 cross_price_rules 中 effective_from <= day 的最新一条；无表/无数据时回退默认 5万/176h。"""
+    try:
+        row = conn.execute(
+            "SELECT monthly_salary, monthly_hours FROM cross_price_rules "
+            "WHERE effective_from <= ? ORDER BY effective_from DESC LIMIT 1", (str(day),)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row:
+        return float(row["monthly_salary"]), float(row["monthly_hours"])
+    return DEFAULT_MONTHLY_SALARY, DEFAULT_MONTHLY_HOURS
+
+
+def hour_price_for(conn, day):
+    """工作日期对应的系数 1 结算单价（元/折算工时）。"""
+    salary, hours = price_rule_for(conn, day)
+    return salary / hours if hours else 0.0
+
+
+def _node_owner_and_muye(conn, node_id):
+    """节点当前的 (归属 Q/L/N, 是否牧野根子树)；沿父链上溯，已删除节点仍按自身 owner。"""
+    row = conn.execute(
+        "SELECT id, parent_id, name, owner FROM project_nodes WHERE id = ?", (node_id,)
+    ).fetchone()
+    if not row:
+        return OWNER_L, False
+    owner = (row["owner"] or "").upper()
+    if owner not in PROJECT_OWNERS:
+        owner = default_project_owner(node_path(conn, node_id))
+    cur, rooted = row, None
+    for _ in range(64):
+        if cur["parent_id"] is None:
+            rooted = cur["name"]
+            break
+        cur = conn.execute(
+            "SELECT id, parent_id, name, owner FROM project_nodes WHERE id = ?",
+            (cur["parent_id"],)).fetchone()
+        if cur is None:
+            break
+    return owner, rooted == "牧野"
+
+
+def record_snapshot(conn, employee_id, node_id, work_date):
+    """记录写入/变更时冻结的历史快照（列名 -> 值）：员工归属/费率、项目归属/是否牧野、结算单价。
+    之后修改归属、费率或单价表只影响此后写入的记录，已入历史不随之变化。"""
+    emp = conn.execute(
+        "SELECT owner, cost_factor FROM employees WHERE id = ?", (employee_id,)).fetchone()
+    emp_owner = ((emp["owner"] if emp else None) or OWNER_S).upper()
+    if emp_owner not in EMPLOYEE_OWNERS:
+        emp_owner = OWNER_S
+    factor = float(emp["cost_factor"] or 0) if emp else 0.0
+    node_owner, is_muye = _node_owner_and_muye(conn, node_id)
+    return {
+        "snap_emp_owner": emp_owner,
+        "snap_cost_factor": factor,
+        "snap_node_owner": node_owner,
+        "snap_is_muye": 1 if is_muye else 0,
+        "snap_hour_price": hour_price_for(conn, work_date),
+    }
+
+
+def backfill_record_snapshots(conn):
+    """把 snap_* 为空的历史记录按当前口径补齐（迁移/兜底用）。返回补齐条数。"""
+    rows = conn.execute(
+        "SELECT id, employee_id, node_id, work_date FROM work_records "
+        "WHERE snap_node_owner IS NULL OR snap_node_owner = ''").fetchall()
+    if not rows:
+        return 0
+    for r in rows:
+        snap = record_snapshot(conn, r["employee_id"], r["node_id"], r["work_date"])
+        conn.execute(
+            "UPDATE work_records SET snap_emp_owner=?, snap_cost_factor=?, snap_node_owner=?, "
+            "snap_is_muye=?, snap_hour_price=? WHERE id=?",
+            (snap["snap_emp_owner"], snap["snap_cost_factor"], snap["snap_node_owner"],
+             snap["snap_is_muye"], snap["snap_hour_price"], r["id"]))
+    conn.commit()
+    return len(rows)
+
+
+def migrate_v7(conn):
+    """
+    老库升级：
+      - work_records 增加 snap_* 快照列（员工归属/费率、项目归属/是否牧野、结算单价）
+      - 新建 cross_price_rules 单价表并写入默认标准（2000-01-01 起 5万/176h）
+      - 对已存在的记录按迁移时的口径回填快照（之后修改归属/费率/单价不影响历史）
+    幂等，可重复执行。返回是否做了改动。
+    """
+    changed = False
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(work_records)")}
+    for col, ddl in (("snap_emp_owner", "TEXT"), ("snap_cost_factor", "REAL"),
+                     ("snap_node_owner", "TEXT"), ("snap_is_muye", "INTEGER"),
+                     ("snap_hour_price", "REAL")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE work_records ADD COLUMN {col} {ddl}")
+            changed = True
+    conn.execute("""CREATE TABLE IF NOT EXISTS cross_price_rules (
+        effective_from TEXT PRIMARY KEY,
+        monthly_salary REAL NOT NULL,
+        monthly_hours  REAL NOT NULL,
+        created_at     TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    )""")
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO cross_price_rules(effective_from, monthly_salary, monthly_hours) "
+        "VALUES ('2000-01-01', ?, ?)", (DEFAULT_MONTHLY_SALARY, DEFAULT_MONTHLY_HOURS))
+    changed = changed or cur.rowcount > 0
+    if changed:
+        conn.commit()
+    if backfill_record_snapshots(conn):
+        changed = True
+    return changed
+
+
 def node_path(conn, node_id):
     """返回从根到该节点的斜线分隔路径字符串。"""
     rows = conn.execute(
@@ -499,9 +705,9 @@ def descendant_ids(conn, node_id):
 
 
 def all_nodes(conn):
-    """按树序返回全部节点，附带 parent_id / 深度 / 路径。"""
+    """按树序返回全部节点，附带 parent_id / 深度 / 路径 / 归属。"""
     rows = conn.execute(
-        "SELECT id, parent_id, name, sort_order, is_leaf FROM project_nodes"
+        "SELECT id, parent_id, name, sort_order, is_leaf, owner FROM project_nodes"
     ).fetchall()
     by_parent = {}
     for r in rows:
@@ -519,6 +725,7 @@ def all_nodes(conn):
                 "name": r["name"],
                 "depth": depth,
                 "is_leaf": bool(r["is_leaf"]),
+                "owner": r["owner"],
                 "path": node_path(conn, r["id"]),
             })
             walk(r["id"], depth + 1)
@@ -535,8 +742,12 @@ if __name__ == "__main__":
     migrated_v3 = migrate_v3(c)
     migrated_v4 = migrate_v4(c)
     migrated_v5 = migrate_v5(c)
+    migrated_v6 = migrate_v6(c)
     added = ensure_nodes(c)
     removed = dedupe_nodes(c)
+    if added or removed:
+        seed_node_owners(c)
+    migrated_v7 = migrate_v7(c)
     print(f"DB: {DB_PATH}")
     print("种子数据已写入" if created else "种子数据已存在，跳过")
     if migrated_v3:
@@ -545,6 +756,10 @@ if __name__ == "__main__":
         print("已执行 v4 迁移：employees.status 员工状态")
     if migrated_v5:
         print("已执行 v5 迁移：employees.cost_factor 成本系数")
+    if migrated_v6:
+        print("已执行 v6 迁移：employees/project_nodes.owner 归属")
+    if migrated_v7:
+        print("已执行 v7 迁移：work_records 快照列 / cross_price_rules 单价表")
     if added:
         print(f"增量补齐 {added} 个节点")
     if migrated:

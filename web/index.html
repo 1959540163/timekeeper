@@ -20,7 +20,6 @@
   <section id="loginPanel">
     <form id="loginForm" class="card form-card login-card">
       <h2>账号登录</h2>
-      <div id="loginHint" class="hint">请选择姓名并输入密码登录。</div>
       <div class="form-row">
         <label for="loginSelect">员工</label>
         <select id="loginSelect" autocomplete="username" required></select>
@@ -72,7 +71,6 @@
     <section id="tab-records" class="tab">
       <div class="card">
         <h2>记录列表</h2>
-        <div class="hint">显示上一周整周至今天的记录，可逐条删除；修改记录请在「每周填报」中进行。</div>
         <div id="recordsTotal" class="day-total">列表合计：0h</div>
         <div id="formMsg" class="msg" role="status"></div>
         <table id="recordTable">
@@ -99,7 +97,6 @@
         </div>
         <dialog id="pasteFillDialog">
           <h2>粘贴填充</h2>
-          <div class="hint">粘贴工作内容 JSON：<code>{"records":[{"date":"2026-12-23","project":"牧野/WCS/WCS后端","description":"做了什么"}]}</code>。<code>project</code> 可省略——写了就按项目树自动选中对应下拉框，没写或匹配不上则留空手选；<code>description</code> 里用「；」分点会自动拆成多行（系统显示为 i./ii. 编号）；工时留空手填；日期必须在当前所选周内（仅上周/本周可填）。</div>
           <textarea id="pasteFillText" rows="10" placeholder='{"records":[{"date":"2026-12-23","project":"牧野/WCS/WCS后端","description":"做了什么"}]}'></textarea>
           <div class="form-actions">
             <button type="button" id="pasteFillApply" class="primary">填入当前周</button>
@@ -138,8 +135,19 @@
           <div class="form-row inline">
             <label>项目分支</label>
             <select id="branchSelect"></select>
+            <label>项目归属</label>
+            <select id="summaryOwner">
+              <option value="">全部</option>
+              <option value="Q">黔如</option>
+              <option value="L">隶首</option>
+            </select>
             <label>周起始日</label>
             <input type="date" id="summaryWeek">
+            <label>差额显示</label>
+            <select id="anomalyMode">
+              <option value="delta">8h差值</option>
+              <option value="abs">实际工时</option>
+            </select>
             <button id="refreshSummary">生成汇总</button>
             <button id="copySummary">复制文本</button>
             <label class="switch" title="开启后按员工分组展示；关闭为文本格式">
@@ -159,6 +167,12 @@
           <div class="form-row inline">
             <label>项目分支</label>
             <select id="quarterBranchSelect"></select>
+            <label>项目归属</label>
+            <select id="quarterOwner">
+              <option value="">全部</option>
+              <option value="Q">黔如</option>
+              <option value="L">隶首</option>
+            </select>
             <label>季度</label>
             <select id="quarterSelect"></select>
             <button id="generateQuarterBtn" class="primary">生成季度汇总</button>
@@ -204,11 +218,10 @@
       <div id="subtab-users" class="subtab" style="display:none">
         <div class="card">
           <h2>用户管理</h2>
-          <div class="hint">勾选权限角色（Leader / Manager / Admin），三项都不勾即为普通员工 Staff；可指定直接汇报的 Leader（可为空）。状态可设为在职 / 休假 / 离职：后两者保留历史数据，但不能登录填报，也不进入缺失与提醒；若该员工有下属，保存时会提示并清空其下属的 Leader 字段，需重新指定他人。成本系数范围 0~1，缺省 Staff 0.4 / Leader 0.8 / Manager、Admin 1，可在统计报表中启用折算。</div>
           <div id="userPasswordStatus" class="msg" role="status"></div>
           <div class="user-list-wrap">
             <div class="user-head">
-              <span>用户</span><span>角色</span><span>状态</span><span>成本系数</span>
+              <span>用户</span><span>角色</span><span>状态</span><span>成本系数</span><span>归属</span>
               <span>Leader</span><span>操作</span>
             </div>
             <div id="userList"></div>
@@ -255,11 +268,11 @@
       <nav id="reportSubTabs" class="subtabs">
         <button data-subtab="hours" class="active">项目工时统计</button>
         <button data-subtab="trend">项目周期曲线</button>
+        <button data-subtab="cross">交叉核算表</button>
       </nav>
       <div id="subtab-report-hours" class="subtab">
         <div class="card">
           <h2>项目工时统计表</h2>
-          <div class="hint">按项目分支结构汇总：父项目累计 = 自身直接工时 + 全部子项目。时间范围留空表示不限。</div>
           <div class="form-row inline">
             <label>项目分支</label>
             <select id="reportBranch"></select>
@@ -280,7 +293,6 @@
       <div id="subtab-report-trend" class="subtab" style="display:none">
         <div class="card">
           <h2>项目周期工时曲线</h2>
-          <div class="hint">选定一个项目，查看其在时间范围内按天/周/月/年聚合的工时变化。时间留空表示不限。</div>
           <div class="form-row inline">
             <label>项目</label><select id="trendNode"></select>
             <label>周期</label>
@@ -296,6 +308,25 @@
           </div>
           <div id="trendMeta" class="report-meta"></div>
           <div id="trendChart"></div>
+        </div>
+      </div>
+      <div id="subtab-report-cross" class="subtab" style="display:none">
+        <div class="card">
+          <h2>交叉核算表</h2>
+          <div class="form-row inline">
+            <label>月份</label><input type="month" id="crossMonth">
+            <button id="runCross" class="primary">生成交叉核算表</button>
+          </div>
+          <div id="crossMeta" class="report-meta"></div>
+          <div id="crossReport"></div>
+          <dialog id="crossDetailDialog">
+            <h2 id="crossDetailTitle"></h2>
+            <div id="crossDetailMeta" class="report-meta"></div>
+            <div id="crossDetailBody"></div>
+            <div class="form-actions">
+              <button type="button" id="closeCrossDetail">关闭</button>
+            </div>
+          </dialog>
         </div>
       </div>
     </section>

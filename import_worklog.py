@@ -167,11 +167,16 @@ def import_records(conn, doc, employee_key=None, dry_run=False):
     if to_insert and not dry_run:
         with conn:
             for rec in to_insert:
+                snap = db.record_snapshot(conn, employee["id"], rec["node"]["id"], rec["date"])
                 conn.execute(
                     "INSERT INTO work_records (employee_id, work_date, node_id, project_path, "
-                    "description, hours, work_type, overtime_ok) VALUES (?,?,?,?,?,?,'work',0)",
+                    "description, hours, work_type, overtime_ok, "
+                    "snap_emp_owner, snap_cost_factor, snap_node_owner, snap_is_muye, snap_hour_price) "
+                    "VALUES (?,?,?,?,?,?,'work',0,?,?,?,?,?)",
                     (employee["id"], rec["date"], rec["node"]["id"], rec["project"],
-                     rec["description"], rec["stored_hours"]),
+                     rec["description"], rec["stored_hours"],
+                     snap["snap_emp_owner"], snap["snap_cost_factor"], snap["snap_node_owner"],
+                     snap["snap_is_muye"], snap["snap_hour_price"]),
                 )
     return {
         "employee": f"{employee['emp_no']}.{employee['name']}",

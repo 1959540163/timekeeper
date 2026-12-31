@@ -30,7 +30,6 @@ h1 { font-size: 20px; margin: 0; letter-spacing: 1px; }
 
 /* ---------- 登录卡片（居中） ---------- */
 #loginPanel { display: flex; justify-content: center; padding: 48px 16px 0; }
-#loginHint { margin: 0 0 6px; text-align: center; background: #eef5fc; }
 #loginMsg { text-align: center; margin: 6px 0 12px; }
 #loginMsg:empty { display: none; }
 
@@ -162,10 +161,11 @@ pre {
   font-size: 13px; line-height: 1.7; min-height: 120px;
 }
 .node-tree { font-size: 13px; line-height: 1.9; }
-.node-tree div { cursor: pointer; padding: 1px 6px; border-radius: 4px; }
-.node-tree div:hover { background: #e6f1fb; }
-.node-tree div.selected { background: #185fa5; color: #fff; }
-.node-tree div.root-node { font-weight: bold; }
+.node-tree .node-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; padding: 1px 6px; border-radius: 4px; }
+.node-tree .node-row:hover { background: #e6f1fb; }
+.node-tree .node-row.selected { background: #185fa5; color: #fff; }
+.node-tree .node-row.root-node .node-name { font-weight: bold; }
+.node-tree .node-owner { min-width: 0; width: 104px; height: 26px; padding: 0 6px; font-size: 12px; flex: 0 0 auto; }
 #missingList, #userList { font-size: 13px; line-height: 1.8; }
 
 /* ---------- 粘贴填充弹窗 ---------- */
@@ -226,7 +226,7 @@ pre {
      子项 min-width:0 允许收缩，避免缩放时把列撑破 */
   grid-template-columns:
     minmax(0, 1.5fr) minmax(204px, max-content) minmax(0, 0.95fr)
-    minmax(0, 0.7fr) minmax(0, 1.4fr) minmax(256px, max-content);
+    minmax(0, 0.7fr) minmax(0, 0.7fr) minmax(0, 1.3fr) minmax(256px, max-content);
   column-gap: 8px; align-items: center;
 }
 .user-head > *, .user-row > * { min-width: 0; }
@@ -237,10 +237,10 @@ pre {
 }
 .user-head span { white-space: nowrap; }
 @media (max-width: 1040px) {
-  /* 容器放不下最小排版宽度（940px）时改为横向滚动，保持列比例不被挤压变形
+  /* 容器放不下最小排版宽度（1000px）时改为横向滚动，保持列比例不被挤压变形
      （此时表头吸顶失效，属预期） */
   .user-list-wrap { overflow-x: auto; }
-  .user-head, .user-row { min-width: 940px; }
+  .user-head, .user-row { min-width: 1000px; }
   .user-head { position: static; }
 }
 .user-row { padding: 7px 0; border-bottom: 1px solid #f0f0f0; line-height: 1.5; }
@@ -300,6 +300,8 @@ pre {
 .summary-delta { font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 999px; white-space: nowrap; }
 .summary-delta.up { color: #0f6e56; background: #e8f5ef; }
 .summary-delta.down { color: #a32d2d; background: #fbeaea; }
+.summary-delta.plain { color: #667085; background: #eef1f4; }
+#summaryOwner, #anomalyMode, #quarterOwner { min-width: 110px; }
 .summary-anomaly { margin-top: 10px; }
 .summary-anomaly legend { color: #a32d2d; }
 .summary-anom-date { font-size: 12px; color: #a32d2d; font-weight: 600; margin: 6px 0 2px; }
@@ -345,3 +347,45 @@ pre {
 .hours-chart .hc-bar { height: 16px; background: linear-gradient(90deg, #185fa5, #6aa9e0); border-radius: 3px; }
 .hours-chart .hc-val { color: #0f6e56; font-variant-numeric: tabular-nums; }
 #trendChart svg { width: 100%; height: auto; border: 1px solid #eef1f4; border-radius: 6px; background: #fff; }
+
+/* ---------- 交叉核算表 ---------- */
+.cross-block { margin-bottom: 16px; }
+.cross-block h3 { font-size: 13px; margin: 0 0 6px; color: #185fa5; }
+.cross-table th, .cross-table td { text-align: center; }
+.cross-table td.cc-row-head { font-weight: 600; text-align: left; }
+.cross-table .cc-hours { display: block; font-variant-numeric: tabular-nums; color: #0f6e56; }
+.cross-table .cc-money { display: block; font-size: 12px; color: #667085; font-variant-numeric: tabular-nums; }
+.cross-table .cc-total .cc-hours { font-weight: 600; }
+.cross-pay-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 8px 10px; border-bottom: 1px solid #eef1f4; font-size: 13px; }
+.cross-pay-row span { color: #555; }
+.cross-pay-row b { font-variant-numeric: tabular-nums; white-space: nowrap; color: #0f6e56; }
+.cross-pay-total span { color: #1f2937; font-weight: 600; }
+.cross-pay-total b { color: #a32d2d; font-size: 14px; }
+.cross-table td.cc-cell { cursor: pointer; }
+.cross-table td.cc-cell:hover { background: #f4f9fe; }
+.cross-pay-click { cursor: pointer; }
+.cross-pay-click:hover { background: #f4f9fe; }
+#crossDetailDialog {
+  width: min(780px, 94vw); border: 1px solid #e5e7eb; border-radius: 12px;
+  padding: 22px 24px 18px; box-shadow: 0 16px 48px rgba(15, 23, 42, .2);
+}
+#crossDetailDialog::backdrop { background: rgb(15 23 42 / 40%); }
+#crossDetailDialog h2 { text-align: center; font-size: 16px; margin: 0 0 10px; }
+#crossDetailBody { max-height: 56vh; overflow: auto; }
+.cross-detail-table th, .cross-detail-table td { padding: 6px 8px; font-size: 12px; }
+.cross-detail-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.cross-detail-table tr.cd-total td { font-weight: 600; color: #0f6e56; }
+/* 二级明细：一级按员工分组，二级为该员工各项目 */
+.cd-grouped tr.cd-emp { cursor: pointer; font-weight: 600; background: #fbfcfd; }
+.cd-grouped tr.cd-emp:hover { background: #eef5fc; }
+.cd-emp .cd-caret { display: inline-block; width: 14px; color: #185fa5; }
+.cd-emp .cd-count { color: #667085; font-weight: 400; font-size: 11px; margin-left: 4px; }
+.cd-subrow td { padding: 2px 8px 10px 24px; background: #fcfdfe; }
+.cross-detail-subtable { width: 100%; border-collapse: collapse; }
+.cross-detail-subtable th { font-size: 11px; color: #667085; font-weight: 500; background: transparent; }
+.cross-detail-subtable th, .cross-detail-subtable td { padding: 4px 8px; font-size: 12px; border-bottom: 1px dashed #eef1f4; }
+.cross-detail-subtable tr:last-child td { border-bottom: 0; }
+.cross-detail-subtable .num { text-align: right; font-variant-numeric: tabular-nums; }
+.cd-sub { font-size: 13px; color: #185fa5; margin: 14px 0 6px; text-align: center; }
+.cd-result { margin-top: 14px; padding: 8px 10px; background: #f6f7f9; border-radius: 6px; font-size: 13px; text-align: center; color: #37475a; }
+.cd-result b { color: #a32d2d; }

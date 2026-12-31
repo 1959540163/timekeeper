@@ -21,6 +21,17 @@ const $ = id => document.getElementById(id);
 // 支持挂在反向代理子路径下（如 IIS 的 /timekeeper），自动识别当前路径前缀
 const PREFIX = location.pathname.replace(/\/(index\.html)?$/, '');
 
+// 登录失效时弹提示，确定后回到登录页；并发请求只弹一次
+let reloginPrompting = false;
+function handleSessionExpired() {
+  if (reloginPrompting) return;
+  reloginPrompting = true;
+  askConfirm('登录状态已失效，请重新登录', () => {
+    setSessionToken('');
+    window.location.reload();
+  }, () => { reloginPrompting = false; });
+}
+
 function request(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
@@ -28,6 +39,10 @@ function request(path, opts = {}) {
     method: opts.method || 'GET',
     headers,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
+  }).then(r => {
+    // 已登录状态下收到 401（会话过期/服务重启/改密）→ 提示重新登录；登录页阶段不提示
+    if (r.status === 401 && me) handleSessionExpired();
+    return r;
   });
 }
 
@@ -128,7 +143,14 @@ function initEmployeeForms() {
   $('missingWeek').value = bootstrap.week.week_start;
   $('summaryWeek').value = bootstrap.week.week_start;
   initQuarterSelect();
+  initCrossMonth();
   fillNodes();
+}
+
+// 交叉核算表默认月份：本月（一期=一个月）
+function initCrossMonth() {
+  const now = new Date();
+  $('crossMonth').value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 }
 
 // 季度汇总下拉：最近 8 个自然季度，默认当前季度
@@ -181,16 +203,48 @@ function dateInfo(day) {
   return (bootstrap.allowed_dates || []).find(x => x.date === day);
 }
 
+// 项目归属下拉：Q=黔如 / L=隶首 / N=非工（交叉核算用，界面只显示中文）
+const NODE_OWNER_DEFS = [
+  { key: 'Q', label: '黔如' },
+  { key: 'L', label: '隶首' },
+  { key: 'N', label: '非工' },
+];
+
 function renderNodeTree() {
   $('nodeTree').innerHTML = numberedNodes().map(n =>
-    `<div data-id="${n.id}" class="${n.depth === 0 ? 'root-node' : ''}" ` +
-    `style="padding-left:${n.depth * 20}px">${'　'.repeat(n.depth)}${n.num} ${esc(n.name)}</div>`
+    `<div class="node-row${n.depth === 0 ? ' root-node' : ''}" data-id="${n.id}">` +
+    `<span class="node-name" style="padding-left:${n.depth * 20}px">${'　'.repeat(n.depth)}${n.num} ${esc(n.name)}</span>` +
+    `<select class="node-owner" title="项目归属（交叉核算用）">` +
+    NODE_OWNER_DEFS.map(o =>
+      `<option value="${o.key}"${(n.owner || 'L') === o.key ? ' selected' : ''}>${o.label}</option>`
+    ).join('') + `</select></div>`
   ).join('');
-  $('nodeTree').querySelectorAll('div').forEach(d => {
-    d.onclick = () => {
-      $('nodeTree').querySelectorAll('div').forEach(x => x.classList.remove('selected'));
+  $('nodeTree').querySelectorAll('.node-row').forEach(d => {
+    d.onclick = ev => {
+      if (ev.target.closest('select')) return;
+      $('nodeTree').querySelectorAll('.node-row').forEach(x => x.classList.remove('selected'));
       d.classList.add('selected');
       $('parentNode').value = d.dataset.id;
+    };
+  });
+  $('nodeTree').querySelectorAll('.node-owner').forEach(sel => {
+    sel.onclick = ev => ev.stopPropagation();
+    sel.onchange = async () => {
+      const row = sel.closest('.node-row');
+      try {
+        await api('/api/nodes', {
+          method: 'POST',
+          body: { role: me.role, action: 'set_owner', id: Number(row.dataset.id), owner: sel.value },
+        });
+        bootstrap = await api('/api/bootstrap');
+        const selected = $('nodeTree').querySelector('.node-row.selected')?.dataset.id;
+        fillNodes();
+        if (selected) {
+          const again = $('nodeTree').querySelector(`.node-row[data-id="${selected}"]`);
+          if (again) again.classList.add('selected');
+        }
+        toast('项目归属已更新');
+      } catch (e) { toast(e.message, false); }
     };
   });
 }
@@ -245,7 +299,6 @@ function enterApp(emp) {
   $('logoutBtn').hidden = false;
   const roleLabel = myRoles().join('+') || 'staff';
   $('whoami').textContent = `当前：${me.emp_no}.${me.name}（${roleLabel}）`;
-  $('loginHint').style.display = 'none';
   $('tabs').style.display = 'flex';
   $('main').style.display = 'block';
   // 缺失与提醒/统计报表/管理：leader 及以上；周报汇总：所有人（后端按角色限定可见范围）
@@ -258,6 +311,9 @@ function enterApp(emp) {
   // 管理页子Tab：用户管理仅 manager/admin 可见；无权限用户默认停在项目管理
   const userTab = document.querySelector('#adminSubTabs button[data-subtab="users"]');
   userTab.style.display = myCanManageUser() ? '' : 'none';
+  // 统计报表：交叉核算表仅 manager/admin 可见（Leader 不可读）
+  document.querySelector('#reportSubTabs button[data-subtab="cross"]').style.display =
+    myCanManageUser() ? '' : 'none';
   switchSubTab('projects');
   document.querySelector('#tabs button[data-tab="records"]').click();
 }
@@ -738,7 +794,9 @@ $('sendReminders').onclick = async () => {
 async function loadSummary() {
   const branch = $('branchSelect').value;
   const week = $('summaryWeek').value;
-  const qs = `branch_id=${branch}&week_start=${week}`;
+  const owner = $('summaryOwner').value;
+  const mode = $('anomalyMode').value;
+  const qs = `branch_id=${branch}&week_start=${week}&project_owner=${owner}&anomaly_mode=${mode}`;
   const [jr, tr] = await Promise.all([
     request(`/api/summary?${qs}`),
     request(`/api/summary?${qs}&format=text`),
@@ -793,11 +851,12 @@ function buildSummaryModel(summary) {
                 byDay: {}, total: 0, anomalies: [] };
         people.set(item.employee_id, row);
       }
-      row.anomalies.push({ date: g.date, delta: item.delta });
+      row.anomalies.push({ date: g.date });
     }
   }
   const list = [...people.values()].sort((a, b) => a.emp_no - b.emp_no);
-  return { days, people: list, anomalies: summary.anomalies || [] };
+  return { days, people: list, anomalies: summary.anomalies || [],
+           anomaly_mode: summary.anomaly_mode || 'delta' };
 }
 
 function renderSummary() {
@@ -851,14 +910,14 @@ function renderSummaryDetail() {
       const anoms = p.anomalies.filter(a => a.date === date);
       const groups = dayData ? dayData.groups : [];
       if (!groups.length && !anoms.length) continue;
-      const chip = dayData ? summaryDeltaChip(dayData.delta) : '';
+      const chip = dayData ? summaryDayChip(dayData) : '';
       const rows = groups.map(g => g.records.map(r => `<div class="work-row">
           <span class="w-path">${esc(g.path)}</span>
           <span class="w-desc">${esc(formatDesc(r.description)).replace(/\n/g, '<br>')}</span>
           <span class="w-hours">${r.hours}h</span>
         </div>`).join('')).join('');
-      const anomRows = anoms.map(a =>
-        `<div class="summary-anom-row"><span>工作时长异表</span>${summaryDeltaChip(a.delta)}</div>`).join('');
+      const anomRows = anoms.map(() =>
+        `<div class="summary-anom-row"><span>未参与项目工作人员</span></div>`).join('');
       const legend = summaryDayLabel(date) + (groups.length ? ` · 当日 ${dayData.hours}h` : '') +
         (chip ? ' ' + chip : '');
       blocks.push(`<fieldset class="week-day work-day summary-day">
@@ -875,16 +934,18 @@ function renderSummaryDetail() {
   }).join('');
 }
 
+// 未参与项目工作人员列表：每天一行，按序号排序、逗号分隔，只列姓名（参与情况看上方正文）
 function renderSummaryAnomalies() {
   const el = $('summaryAnomalies');
   if (!summaryModel.anomalies.length) { el.innerHTML = ''; return; }
-  const inner = summaryModel.anomalies.map(g => `
-      <div class="summary-anom-date">${summaryDayLabel(g.date)}</div>
-      ${g.items.map(i => `<div class="summary-anom-row">
-        <span>${esc(i.emp_no)}. ${esc(i.name)}</span>${summaryDeltaChip(i.delta)}
-      </div>`).join('')}`).join('');
+  const inner = summaryModel.anomalies.map(g => {
+    const items = [...g.items].sort((a, b) => a.emp_no - b.emp_no);
+    const names = items.map(i => `${esc(i.emp_no)}. ${esc(i.name)}`).join('，');
+    return `<div class="summary-anom-date">${summaryDayLabel(g.date)}</div>
+      <div class="summary-anom-row"><span>${names}</span></div>`;
+  }).join('');
   el.innerHTML = `<fieldset class="week-day work-day summary-day summary-anomaly">
-    <legend>工作时长异表</legend>${inner}
+    <legend>未参与项目工作人员列表</legend>${inner}
   </fieldset>`;
 }
 
@@ -893,6 +954,19 @@ function summaryDeltaChip(delta) {
   const v = Math.round(Number(delta) * 100) / 100;
   if (Math.abs(v) < 1e-9) return '';
   return `<span class="summary-delta ${v > 0 ? 'up' : 'down'}">${v > 0 ? '+' : '-'}${Math.abs(v)}h</span>`;
+}
+
+// 姓名旁差额：差值模式显示 ±xh；实际工时模式显示当日范围内实际工时（如 4h），显示规则不变（正好 8h / 未选范围不标）
+function summaryDayChip(dayData) {
+  if (!dayData) return '';
+  if (summaryModel?.anomaly_mode === 'abs') {
+    const delta = dayData.delta;
+    if (delta === null || delta === undefined) return '';
+    if (Math.abs(Math.round(Number(delta) * 100) / 100) < 1e-9) return '';
+    const v = Math.round(Number(dayData.hours || 0) * 100) / 100;
+    return `<span class="summary-delta plain">${v}h</span>`;
+  }
+  return summaryDeltaChip(dayData.delta);
 }
 
 function summaryDayLabel(dateStr) {
@@ -919,7 +993,9 @@ $('copySummary').onclick = async () => {
 async function loadQuarterSummary() {
   const branch = $('quarterBranchSelect').value;
   const quarter = $('quarterSelect').value;
-  const r = await request(`/api/summary/quarter?branch_id=${branch}&quarter=${quarter}&format=text`);
+  const owner = $('quarterOwner').value;
+  const r = await request(`/api/summary/quarter?branch_id=${branch}&quarter=${quarter}` +
+    `&project_owner=${owner}&format=text`);
   $('quarterText').textContent = r.ok ? await r.text() : '生成失败';
 }
 $('generateQuarterBtn').onclick = loadQuarterSummary;
@@ -1036,12 +1112,17 @@ async function loadUsers() {
       `<option value="${x.id}" ${x.id === e.leader_id ? 'selected' : ''}>${x.emp_no}. ${x.name}${x.status && x.status !== 'active' ? '（' + statusDefs.find(d => d.key === x.status)?.label + '）' : ''}</option>`).join('');
     const noneSel = e.leader_id ? '' : ' selected';
     const inactive = status !== 'active' ? ' is-inactive' : '';
+    const empOwner = (e.owner || 'S').toUpperCase();
+    const ownerSel = `<select class="uOwner" data-eid="${e.id}"${disabled} title="员工归属（交叉核算用）">` +
+      `<option value="R"${empOwner === 'R' ? ' selected' : ''}>黔如</option>` +
+      `<option value="S"${empOwner === 'S' ? ' selected' : ''}>隶首</option></select>`;
     return `<div class="user-row${inactive}" data-eid="${e.id}" data-status="${status}" data-subs="${e.subordinate_count || 0}">
       <span class="u-name" title="${e.emp_no}. ${e.name}">${e.emp_no}. ${e.name}${e.subordinate_count ? '（下属 ' + e.subordinate_count + ' 人）' : ''}</span>
       <span class="u-roles">${checks}</span>
       ${statusSel}
       <input type="number" class="uCost" data-eid="${e.id}" min="0" max="1" step="0.05"${disabled}
              value="${Number(e.cost_factor ?? 0.4).toFixed(2)}" title="0~1，缺省：Staff 0.4 / Leader 0.8 / Manager 1">
+      ${ownerSel}
       <select class="uLeader" data-eid="${e.id}"${disabled}>
         <option value=""${noneSel}>（无 Leader）</option>${leaders}
       </select>
@@ -1131,6 +1212,7 @@ window.saveUser = async id => {
   const leaderId = row.querySelector('.uLeader').value;
   const status = row.querySelector('.uStatus').value;
   const costFactor = row.querySelector('.uCost').value;
+  const owner = row.querySelector('.uOwner').value;
   const oldStatus = row.dataset.status || 'active';
   const subs = Number(row.dataset.subs || 0);
 
@@ -1138,7 +1220,7 @@ window.saveUser = async id => {
     try {
       const saved = await api('/api/employees/update', {
         method: 'POST',
-        body: { role: me.role, id, roles, leader_id: leaderId, status, cost_factor: costFactor },
+        body: { role: me.role, id, roles, leader_id: leaderId, status, cost_factor: costFactor, owner },
       });
       bootstrap = await api('/api/bootstrap');
       await loadUsers();
@@ -1212,9 +1294,9 @@ function switchReportSubTab(name) {
   document.querySelectorAll('#reportSubTabs button').forEach(x => x.classList.remove('active'));
   const btn = document.querySelector(`#reportSubTabs button[data-subtab="${name}"]`);
   if (btn) btn.classList.add('active');
-  document.querySelectorAll('#subtab-report-hours, #subtab-report-trend')
-    .forEach(s => s.style.display = 'none');
+  document.querySelectorAll('#tab-reports .subtab').forEach(s => s.style.display = 'none');
   $('subtab-report-' + name).style.display = 'block';
+  if (name === 'cross' && !crossData) runCrossAccounting();
 }
 document.querySelectorAll('#reportSubTabs button').forEach(b => {
   b.onclick = () => switchReportSubTab(b.dataset.subtab);
@@ -1368,6 +1450,202 @@ function renderLineChart(series, period) {
 }
 
 $('runTrend').onclick = runTrend;
+
+// ---- 交叉核算表（黔如 Q / 隶首 L 互相应付） ----
+let crossData = null;
+
+function fmtMoney(v) {
+  return '¥' + Number(v || 0).toLocaleString('zh-CN',
+    { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function fmtCostHours(v) {
+  return Number(v || 0).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + 'h';
+}
+// YYYY-MM-DD 的前一天（纯日期运算，本地时区）
+function dayBefore(dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const t = new Date(y, m - 1, d - 1);
+  const p = n => String(n).padStart(2, '0');
+  return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())}`;
+}
+
+const ZERO_CELL = { hours: 0, cost_hours: 0, amount: 0 };
+
+function crossCellHtml(c) {
+  const cell = c || ZERO_CELL;
+  return `<span class="cc-hours">${fmtCostHours(cell.cost_hours)}</span>` +
+    `<span class="cc-money">${fmtMoney(cell.amount)}</span>`;
+}
+
+function crossTableHtml(title, table, cat) {
+  const rows = [['Q', '黔如项目'], ['L', '隶首项目']];
+  return `<div class="cross-block">
+    <h3>${title}</h3>
+    <table class="cross-table">
+      <thead><tr><th>项目归属</th><th>黔如员工</th><th>隶首员工</th><th>合计</th></tr></thead>
+      <tbody>${rows.map(([key, label]) => {
+        const r = table[key] || {};
+        const td = (eo, extra) =>
+          `<td class="cc-cell${extra || ''}" data-cat="${cat}" data-po="${key}" data-eo="${eo}" ` +
+          `title="点击查看明细来源">${crossCellHtml(r[eo])}</td>`;
+        return `<tr>
+          <td class="cc-row-head">${label}</td>
+          ${td('R')}
+          ${td('S')}
+          ${td('total', ' cc-total')}
+        </tr>`;
+      }).join('')}</tbody>
+    </table>
+  </div>`;
+}
+
+function renderCrossAccounting() {
+  const d = crossData;
+  if (!d) return;
+  $('crossMeta').textContent =
+    `周期：${d.date_from} ~ ${d.date_to} ｜ 系数1结算价：${d.monthly_hours}h/月（22天×8h）＝` +
+    `${Number(d.monthly_salary).toLocaleString()}元 → ${fmtMoney(d.hour_price)}/折算工时 ｜ ` +
+    `口径：折算工费（工时×费率） ｜ 非工项目、Admin 不计入`;
+  const pay = p => `${fmtCostHours(p.cost_hours)}（${fmtMoney(p.amount)}）`;
+  const prevEnd = dayBefore(d.date_from);
+  const prevLabel = prevEnd < d.base_date ? '' : `${d.base_date} ~ ${prevEnd}`;
+  $('crossReport').innerHTML =
+    crossTableHtml('一、牧野项目工费', d.muye, 'muye') +
+    crossTableHtml('二、其他项目工时统计（非牧野项目）', d.other, 'other') +
+    crossTableHtml('三、全部项目工费（牧野 + 其他）', d.all, 'all') +
+    `<div class="cross-block cross-pay">
+      <h3>四、隶首应付黔如</h3>
+      <div class="cross-pay-row cross-pay-click" title="点击查看计入/扣减明细">
+        <span>本期应付 ＝ 黔如员工在隶首项目的工费 − 隶首员工在黔如项目的工费</span><b>${pay(d.payable)}</b></div>
+      <div class="cross-pay-row"><span>期初累积应付${prevLabel ? `（${prevLabel}）` : ''}</span><b>${pay(d.prev_cumulative)}</b></div>
+      <div class="cross-pay-row cross-pay-total"><span>期末累积应付 ＝ 期初累积 + 本期应付</span><b>${pay(d.cumulative)}</b></div>
+    </div>`;
+}
+
+// ---- 交叉核算明细弹窗：每笔工费的来源（员工 × 项目 × 工时 × 费率 × 单价） ----
+const CROSS_CAT_LABEL = { muye: '牧野项目工费', other: '其他项目工时统计', all: '全部项目工费' };
+const CROSS_PO_LABEL = { Q: '黔如项目', L: '隶首项目' };
+const CROSS_EO_LABEL = { R: '黔如员工', S: '隶首员工', total: '合计' };
+
+// 二级明细表：一级按员工分组（该员工合计），二级为该员工在每个项目上的工时/费率/折算/金额
+// totals 传单元格的权威合计（逐条明细四舍五入后相加可能有 1 分钱尾差，合计以单元格为准）
+function crossDetailTableHtml(entries, totals) {
+  if (!entries || !entries.length) return '<div class="hint">该单元格没有明细</div>';
+  const total = totals || entries.reduce((a, e) => ({
+    hours: a.hours + e.hours, cost_hours: a.cost_hours + e.cost_hours,
+    amount: a.amount + e.amount,
+  }), { hours: 0, cost_hours: 0, amount: 0 });
+  const num = v => Math.round(Number(v || 0) * 100) / 100;
+  const groups = new Map();
+  for (const e of entries) {
+    let g = groups.get(e.emp_no);
+    if (!g) {
+      g = { emp_no: e.emp_no, name: e.name, items: [], hours: 0, cost_hours: 0, amount: 0 };
+      groups.set(e.emp_no, g);
+    }
+    g.items.push(e);
+    g.hours += e.hours;
+    g.cost_hours += e.cost_hours;
+    g.amount += e.amount;
+  }
+  const list = [...groups.values()].sort((a, b) => a.emp_no - b.emp_no);
+  const subTable = g => `<table class="cross-detail-subtable">
+    <thead><tr><th>项目</th><th class="num">原始工时</th><th class="num">费率</th>
+      <th class="num">折算工时</th><th class="num">金额</th></tr></thead>
+    <tbody>${g.items.map(e => `<tr>
+      <td>${esc(e.project_path)}</td>
+      <td class="num">${e.hours}h</td>
+      <td class="num">${e.cost_factor}</td>
+      <td class="num">${e.cost_hours}h</td>
+      <td class="num">${fmtMoney(e.amount)}</td></tr>`).join('')}
+    </tbody></table>`;
+  return `<table class="cross-detail-table cd-grouped">
+    <thead><tr><th>员工（点行展开/收起项目）</th><th class="num">原始工时</th>
+      <th class="num">折算工时</th><th class="num">金额</th></tr></thead>
+    <tbody>${list.map(g => `
+      <tr class="cd-emp" data-emp="${g.emp_no}" title="点击展开/收起项目明细">
+        <td><span class="cd-caret">▾</span>${g.emp_no}. ${esc(g.name)}` +
+        `<span class="cd-count">（${g.items.length} 项）</span></td>
+        <td class="num">${num(g.hours)}h</td>
+        <td class="num">${num(g.cost_hours)}h</td>
+        <td class="num">${fmtMoney(g.amount)}</td></tr>
+      <tr class="cd-subrow" data-emp="${g.emp_no}"><td colspan="4">${subTable(g)}</td></tr>`).join('')}
+      <tr class="cd-total"><td>合计</td>
+        <td class="num">${num(total.hours)}h</td>
+        <td class="num">${num(total.cost_hours)}h</td>
+        <td class="num">${fmtMoney(total.amount)}</td></tr>
+    </tbody></table>`;
+}
+
+// 绑定一级行的展开/收起
+function bindCrossDetailToggle(root) {
+  root.querySelectorAll('tr.cd-emp').forEach(tr => {
+    tr.onclick = () => {
+      const sub = root.querySelector(`tr.cd-subrow[data-emp="${tr.dataset.emp}"]`);
+      if (!sub) return;
+      sub.hidden = !sub.hidden;
+      tr.querySelector('.cd-caret').textContent = sub.hidden ? '▸' : '▾';
+    };
+  });
+}
+
+function openCrossDetail(cat, po, eo) {
+  if (!crossData || !crossData.details) return;
+  const entries = (((crossData.details[cat] || {})[po] || {})[eo]) || [];
+  const cell = ((crossData[cat] || {})[po] || {})[eo];
+  $('crossDetailTitle').textContent =
+    `工费明细：${CROSS_CAT_LABEL[cat]} · ${CROSS_PO_LABEL[po]} × ${CROSS_EO_LABEL[eo]}`;
+  $('crossDetailMeta').textContent =
+    `周期：${crossData.date_from} ~ ${crossData.date_to} ｜ 金额 = 折算工时 × 记录当时的结算单价（按写入时快照，历史不随设置修改变化）`;
+  $('crossDetailBody').innerHTML = crossDetailTableHtml(entries, cell);
+  bindCrossDetailToggle($('crossDetailBody'));
+  $('crossDetailDialog').showModal();
+}
+
+function openCrossPayDetail() {
+  if (!crossData || !crossData.details) return;
+  const plus = (crossData.details.all.L || {}).R || [];
+  const minus = (crossData.details.all.Q || {}).S || [];
+  const d = crossData;
+  $('crossDetailTitle').textContent = '隶首应付黔如 · 本期应付明细';
+  $('crossDetailMeta').textContent =
+    `周期：${d.date_from} ~ ${d.date_to} ｜ 本期应付 = 计入 − 扣减`;
+  $('crossDetailBody').innerHTML =
+    `<h4 class="cd-sub">计入：${CROSS_PO_LABEL.L} × ${CROSS_EO_LABEL.R}</h4>` +
+    crossDetailTableHtml(plus, d.all.L.R) +
+    `<h4 class="cd-sub">扣减：${CROSS_PO_LABEL.Q} × ${CROSS_EO_LABEL.S}</h4>` +
+    crossDetailTableHtml(minus, d.all.Q.S) +
+    `<div class="cd-result">本期应付 ＝ 计入 ${fmtCostHours(d.all.L.R.cost_hours)}（${fmtMoney(d.all.L.R.amount)}）` +
+    ` − 扣减 ${fmtCostHours(d.all.Q.S.cost_hours)}（${fmtMoney(d.all.Q.S.amount)}）` +
+    ` ＝ <b>${fmtCostHours(d.payable.cost_hours)}（${fmtMoney(d.payable.amount)}）</b></div>`;
+  bindCrossDetailToggle($('crossDetailBody'));
+  $('crossDetailDialog').showModal();
+}
+
+$('crossReport').onclick = ev => {
+  if (ev.target.closest('.cross-pay-click')) { openCrossPayDetail(); return; }
+  const td = ev.target.closest('.cc-cell');
+  if (td) openCrossDetail(td.dataset.cat, td.dataset.po, td.dataset.eo);
+};
+$('closeCrossDetail').onclick = () => $('crossDetailDialog').close();
+
+async function runCrossAccounting() {
+  const month = $('crossMonth').value;
+  if (!month) {
+    $('crossMeta').textContent = '请选择月份';
+    $('crossReport').innerHTML = '';
+    return;
+  }
+  try {
+    crossData = await api(`/api/reports/cross-accounting?month=${month}`);
+    renderCrossAccounting();
+  } catch (e) {
+    crossData = null;
+    $('crossMeta').textContent = '生成失败：' + e.message;
+    $('crossReport').innerHTML = '';
+  }
+}
+$('runCross').onclick = runCrossAccounting;
 
 // ---- 工作日历 ----
 // bootstrap.work_calendar: [{date, kind}]，kind: holiday=放假(工作日变休) / workday=调休上班(周末变班)
